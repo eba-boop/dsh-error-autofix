@@ -5,14 +5,25 @@
 #   - id: dsh-error-autofix
 #     config:
 #       cooldownSec: 300
+#       repairModel: baidu/deepseek-v4.1-flash-1214
+#       repairFallbackModels:
+#         - magpie/dumate/qwen38-flash
 - insert:
     - id: dsh-error-autofix
       name: 'dsh-error-autofix'
       config:
         enabled: true            # 总开关
-        cooldownSec: 600         # 同一会话 + 同一错误码的冷却时间（秒）
+        mode: repair             # repair = 允许最小修复；diagnose = 只读诊断（不改任何文件）
+        cooldownSec: 600         # 同一会话 + 同一错误指纹的冷却时间（秒）
         maxConcurrent: 1         # 同时最多运行几个检修会话
         maxRecentEvents: 12      # 随提示词附带的最近事件条数
         reportDir: ''            # 报告目录，留空 = <DSH_HOME>/error-repair
+        retentionDays: 30        # 超过多少天的旧 .md 报告自动清理；0 = 不清理
+        repairTimeoutSec: 900    # 单个检修会话最长运行秒数，超时释放并发名额；0 = 不限制
         promptTemplate: ''       # 自定义检修提示词，留空 = 使用内置模板
-        repairModel: ''          # 检修会话用的模型 "provider/model"；留空 = 沿用当前默认模型
+        repairModel: ''          # 检修会话首选模型 "provider/model"；留空 = 沿用当前默认模型
+        repairFallbackModels: [] # 检修模型链：检修会话自己报错时依次切换重试（provider/model 列表）
+        notify: true             # 检修开始 / 完成 / 失败时弹系统通知
+        sourceFollowup: false    # 检修完成后把结论摘要回写进来源会话（会触发来源会话再跑一轮模型）
+        repairWorkspaceTitle: 报错检修 # 检修会话在侧栏归入的工作区分组标题；留空 = 不分组，沿用来源目录
+        repairWorkspaceDir: ''   # 检修工作区目录，留空 = <reportDir>/workspace
