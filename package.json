@@ -1,0 +1,31 @@
+{
+  "name": "dsh-error-autofix",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness 插件：当对话因报错终止时，自动新建一个检修会话分析根因并给出（或执行）最小修复。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "error-repair",
+    "auto-fix"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
