@@ -1,0 +1,18 @@
+# dsh-error-autofix bundle patch
+# 用法：安装本插件后，它会在当前 profile 中插入一行 dsh-error-autofix 插件。
+# 下面的 config 都可以留空（使用默认值），也可以在 profile 的 cordis.patch.yml 里用
+# 相同的 id 覆盖，例如：
+#   - id: dsh-error-autofix
+#     config:
+#       cooldownSec: 300
+- insert:
+    - id: dsh-error-autofix
+      name: 'dsh-error-autofix'
+      config:
+        enabled: true            # 总开关
+        cooldownSec: 600         # 同一会话 + 同一错误码的冷却时间（秒）
+        maxConcurrent: 1         # 同时最多运行几个检修会话
+        maxRecentEvents: 12      # 随提示词附带的最近事件条数
+        reportDir: ''            # 报告目录，留空 = <DSH_HOME>/error-repair
+        promptTemplate: ''       # 自定义检修提示词，留空 = 使用内置模板
+        repairModel: ''          # 检修会话用的模型 "provider/model"；留空 = 沿用当前默认模型
