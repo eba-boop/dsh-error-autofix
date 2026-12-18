@@ -1,6 +1,6 @@
 /**
  * dsh-error-autofix — DeepSeek Harness 插件
- * v0.3.1
+ * v0.4.0
  *
  * 当对话以报错结束（durable 事件 turn/end 且 reason.kind === 'error'）时，
  * 自动通过宿主自带的 sessionController 新建一个「检修会话」（和点“新建会话”等价），
@@ -17,12 +17,16 @@
  * - 诊断材料优先用本次运行实时事件；若内存里没有（如重启后继续旧会话），回退读取会话的 zstd 日志尾部。
  * - 检修会话归入独立的侧栏工作区分组（默认标题「报错检修」），不与日常会话混在一起；创建失败自动回退到来源目录。
  * - 切换检修模型后会把用户原来的「默认模型」恢复回去，避免检修模型污染日常对话。
+ * - v0.4.0：进入提示词/报告/历史的文本先做密钥脱敏；常见明确错误走本地快诊（不调用模型）；
+ *   同会话 / 全局触发次数熔断；检修结束后自动验证改过的 DSH 配置（失败自动回滚并让检修会话重试一次）；
+ *   记住上次成功的检修模型并优先使用，检修会话报错时优先换到不同 provider 的候选模型。
  */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
+import { connect as netConnect } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import zlib from 'node:zlib'
@@ -55,6 +59,22 @@ const DEFAULTS = {
   repairWorkspaceTitle: '报错检修',
   // 检修工作区的目录；留空 = <reportDir>/workspace。
   repairWorkspaceDir: '',
+  // 本地快诊：命中常见且根因明确的错误（端口非法、连接被拒、401/403、429、上下文超限等）时直接写诊断报告，不调用模型。
+  quickTriage: true,
+  // 熔断：同一来源会话在 breakerWindowSec 秒内最多触发几次检修（0 = 不限制）。
+  maxRepairsPerSession: 3,
+  // 熔断：全局每 1 小时最多触发几次检修（0 = 不限制）。
+  maxRepairsPerHour: 12,
+  // 每会话熔断统计窗口（秒）。
+  breakerWindowSec: 1800,
+  // 检修完成后自动验证被改动过的 DSH 配置（JSON 可解析、YAML 无 Tab、baseURL/端口合法）；未通过则自动回滚并让检修会话重试。
+  verifyRepair: true,
+  // 自动验证未通过时，让同一检修会话重试的最大次数（0 = 不重试，直接回滚）。
+  verifyRetries: 1,
+  // 自动验证时对新增/改动的 baseURL 做 TCP 连通性探测的超时秒数（0 = 不探测；探测结果仅作参考，不影响通过与否）。
+  verifyProbeSec: 2,
+  // 记住上次成功的检修模型，下次检修优先用它（避免每次都先撞已知不可用的模型）。
+  smartModelOrder: true,
 }
 
 const MODEL_PATTERN = /^[^\s/]+\/\S+$/
@@ -142,6 +162,9 @@ export function validateConfig(input) {
       case 'enabled':
       case 'notify':
       case 'sourceFollowup':
+      case 'quickTriage':
+      case 'verifyRepair':
+      case 'smartModelOrder':
         if (typeof value !== 'boolean') issues.push({ message: `${key} 必须是 true/false`, path: [key] })
         else values[key] = value
         break
@@ -152,12 +175,20 @@ export function validateConfig(input) {
       case 'cooldownSec':
       case 'retentionDays':
       case 'repairTimeoutSec':
+      case 'breakerWindowSec':
+      case 'verifyProbeSec':
         if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) issues.push({ message: `${key} 必须是 ≥ 0 的数字`, path: [key] })
         else values[key] = value
         break
       case 'maxConcurrent':
       case 'maxRecentEvents':
         if (typeof value !== 'number' || !Number.isFinite(value) || value < 1 || Math.floor(value) !== value) issues.push({ message: `${key} 必须是 ≥ 1 的整数`, path: [key] })
+        else values[key] = value
+        break
+      case 'maxRepairsPerSession':
+      case 'maxRepairsPerHour':
+      case 'verifyRetries':
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || Math.floor(value) !== value) issues.push({ message: `${key} 必须是 ≥ 0 的整数`, path: [key] })
         else values[key] = value
         break
       case 'reportDir':
@@ -209,6 +240,36 @@ export const Config = {
 // 小工具
 // ---------------------------------------------------------------------------
 
+/**
+ * 密钥脱敏：错误原文 / 错误对象 / 最近事件 / 报告 / 历史 / 通知里可能夹带密钥或令牌，
+ * 在进入提示词（发给检修模型）和落盘之前先替换成 [REDACTED]。纯字符串替换，不改动其它内容。
+ */
+const SECRET_PATTERNS = [
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, 'github_pat_[REDACTED]'],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/g, 'gh*_[REDACTED]'],
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/g, 'sk-[REDACTED]'],
+  [/\bAKIA[0-9A-Z]{16}\b/g, 'AKIA[REDACTED]'],
+  [/\bAIza[0-9A-Za-z_-]{30,}\b/g, 'AIza[REDACTED]'],
+  [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, 'xox[REDACTED]'],
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{10,}/gi, '$1 [REDACTED]'],
+  [/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/g, '$1[REDACTED]@'],
+  [/("?[A-Za-z0-9_.-]*(?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|token)"?\s*[:=]\s*"?)([^\s"',;}\]]{6,})/gi, '$1[REDACTED]'],
+]
+
+export function redactSecrets(value) {
+  let text = String(value ?? '')
+  for (const [re, sub] of SECRET_PATTERNS) text = text.replace(re, sub)
+  return text
+}
+
+/** fetch 规范禁止连接的端口（WHATWG bad ports），baseURL 用了这些端口请求会在发出前失败。 */
+const BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104,
+  109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
+  526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+  3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+])
+
 function stringify(value, max = 400) {
   let text
   try {
@@ -217,6 +278,7 @@ function stringify(value, max = 400) {
     text = String(value)
   }
   if (text === undefined) text = String(value)
+  text = redactSecrets(text)
   return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
@@ -291,9 +353,10 @@ function modelTagOf(message) {
   return ''
 }
 
-/** 把一段文本压成单行并限制长度（用于事件摘要）。 */
+/** 把一段文本压成单行并限制长度（用于事件摘要）；先脱敏再截断，避免半截密钥漏网。 */
 function inline(text, max = 1000) {
-  const flat = String(text ?? '').replace(/\s*\r?\n\s*/g, ' ⏎ ')
+  const flat = redactSecrets(text)
+    .replace(/\s*\r?\n\s*/g, ' ⏎ ')
   return flat.length > max ? `${flat.slice(0, max)}…` : flat
 }
 
@@ -336,6 +399,345 @@ function digestEvent(event) {
     default:
       return null
   }
+}
+
+// ---------------------------------------------------------------------------
+// 本地快诊规则层：对根因明确、模型介入收益低的错误直接给出确定性诊断（不调用模型，毫秒级）
+// ---------------------------------------------------------------------------
+
+/**
+ * @param {string} code
+ * @param {string} message 已脱敏的错误原文
+ * @param {unknown} status HTTP 状态（可能是数字或 '无'）
+ * @returns {{ id: string, title: string, category: string, conclusion: string, evidence: string[], steps: string[], needles: string[], envHints: boolean } | undefined}
+ */
+function quickDiagnose(code, message, status) {
+  const statusNum = typeof status === 'number' ? status : Number(status)
+  const lower = `${code} ${message}`.toLowerCase()
+  const has = (re) => re.test(lower) || (Number.isFinite(statusNum) && re.test(String(statusNum)))
+  const evidence = []
+  const ev = (text) => evidence.push(text)
+
+  // 1. provider 地址端口非法（bad port）
+  if (has(/bad port|err_invalid_url|invalid port|port out of range|端口.{0,6}(非法|无效|越界)/)) {
+    return {
+      id: 'invalid-baseurl-port',
+      title: 'provider 地址端口非法（bad port）',
+      category: '本地配置',
+      conclusion: '模型服务地址（baseURL）里的端口非法，或使用了 fetch 规范禁止连接的端口（例如 :9）：请求在发出前就被拦截了，和密钥、模型都无关。',
+      evidence: [`错误码 ${code}${statusNum === statusNum ? `，HTTP 状态 ${status}` : ''}`, '错误原文包含 bad port / 端口非法特征'],
+      steps: [
+        '检查 DSH 配置里对应 provider 的 `baseURL`：端口必须在 1–65535，且不能用 9、25 等被 fetch 规范禁用的端口（占位地址 `http://127.0.0.1:9/v1` 一定会失败）。',
+        '把 `baseURL` 改成真实可用的服务地址（例如本机 Magpie 网关 `http://127.0.0.1:3425/v1`），保存后重启 DSH 或重新发起对话。',
+      ],
+      needles: ['baseURL'],
+      envHints: false,
+    }
+  }
+
+  // 2. 连接被拒（服务未启动 / 端口不对）
+  if (has(/econnrefused|connection refused|connect refused/)) {
+    const m = message.match(/econnrefused\s+([^\s:]+):(\d{1,5})/i) || message.match(/((?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])):(\d{1,5})/i)
+    const target = m ? `${m[1]}:${m[2]}` : ''
+    const portPart = m ? `:${m[2]}` : ''
+    if (target) ev(`错误里给出的目标地址：${target}`)
+    else ev('错误原文包含 ECONNREFUSED')
+    ev(`错误码 ${code}`)
+    return {
+      id: 'connection-refused',
+      title: '连接被拒绝（目标服务未启动或端口不对）',
+      category: '本地环境 / 网络',
+      conclusion: target
+        ? `目标地址 ${target} 拒绝连接：该端口上没有服务在监听，通常是本地网关/模型服务没启动，或配置指向了错误端口。`
+        : '目标服务拒绝连接：本地网关/模型服务可能没启动，或配置指向了错误端口。',
+      evidence,
+      steps: [
+        target
+          ? `确认 ${target} 对应的服务已启动并在监听（例如本机 Magpie 网关需要先启动 Magpie）。`
+          : '确认对应的网关/模型服务已启动并在监听。',
+        '检查 DSH 配置里该 provider 的 `baseURL` 端口是否与实际一致（本机 Magpie 网关默认端口 3425）。',
+        '若服务确实在运行仍报错，检查是否被防火墙或系统代理拦截。',
+      ],
+      needles: [portPart, 'baseURL'].filter(Boolean),
+      envHints: false,
+    }
+  }
+
+  // 3. DNS 解析失败
+  if (has(/enotfound|getaddrinfo|eai_again/)) {
+    ev('错误原文包含 ENOTFOUND / getaddrinfo（DNS 解析失败）')
+    ev(`错误码 ${code}`)
+    return {
+      id: 'dns',
+      title: '域名解析失败（ENOTFOUND）',
+      category: '本地环境 / 网络',
+      conclusion: 'provider 的域名解析不了：可能是 baseURL 主机名拼错、当前网络不可用，或 DNS / 代理配置有问题。',
+      evidence,
+      steps: [
+        '核对配置里 `baseURL` 的主机名是否拼写正确（例如 `api.deepseek.com` / `127.0.0.1`）。',
+        '确认这台机器当前能正常上网、DNS 可用；若走代理，检查系统/终端代理设置。',
+        '在浏览器或命令行确认该域名能解析后，重试对话。',
+      ],
+      needles: ['baseURL'],
+      envHints: false,
+    }
+  }
+
+  // 4. 超时
+  if (code.toUpperCase() === 'TIMEOUT' || has(/etimedout|und_err_connect_timeout|timeout|timed out|超时/)) {
+    ev(`错误码 ${code}${statusNum === statusNum ? `，HTTP 状态 ${status}` : ''}`)
+    ev('错误原文包含超时特征（TIMEOUT / ETIMEDOUT / timeout）')
+    return {
+      id: 'timeout',
+      title: '模型请求超时',
+      category: '网络 / 模型服务',
+      conclusion: '模型服务在规定时间内没有返回响应：常见于网络慢、代理不稳、上游模型拥堵或服务卡住。',
+      evidence,
+      steps: [
+        '稍等片刻后重试一次（常见为临时性拥堵）。',
+        '检查网络/代理是否稳定，必要时换一个模型或 provider 试试。',
+        '如果只有某个 provider 持续超时，先换用其他可用模型，再查该 provider 的状态。',
+      ],
+      needles: ['baseURL'],
+      envHints: false,
+    }
+  }
+
+  // 5. 其它网络层错误
+  if (has(/econnreset|socket hang up|epipe|fetch failed|connection error|network error|econnaborted|und_err/)) {
+    ev('错误原文包含网络层错误特征（ECONNRESET / fetch failed / connection error 等）')
+    ev(`错误码 ${code}`)
+    return {
+      id: 'network',
+      title: '网络连接异常',
+      category: '本地环境 / 网络',
+      conclusion: '请求模型服务时连接被中断或失败：可能是网络抖动、代理/防火墙拦截，或 baseURL 的协议/端口写错。',
+      evidence,
+      steps: [
+        '确认配置里 `baseURL` 协议正确（http/https）且地址、端口与服务一致。',
+        '检查网络、代理、VPN 或防火墙是否拦截了该地址。',
+        '稍后重试；若持续失败，换一个模型或 provider 验证是否为该服务的问题。',
+      ],
+      needles: ['baseURL'],
+      envHints: false,
+    }
+  }
+
+  // 6. 认证失败（401/403）
+  if (code.toUpperCase() === 'AUTH' || statusNum === 401 || statusNum === 403
+    || has(/invalid api key|incorrect api key|unauthorized|authentication|permission denied|forbidden|invalid.{0,12}(api.?key|token|key)/)) {
+    ev(`错误码 ${code}${statusNum === statusNum ? `，HTTP 状态 ${status}` : ''}`)
+    ev('错误原文包含认证失败特征（invalid api key / unauthorized 等）')
+    return {
+      id: 'auth',
+      title: 'API Key 缺失或无效（401/403）',
+      category: '本地配置',
+      conclusion: '模型服务拒绝了认证：对应 provider 的 API Key 没配置、写错、已失效，或该 Key 没有访问此模型的权限。',
+      evidence,
+      steps: [
+        '检查该 provider 在 DSH 配置里指向的环境变量（`apiKeyEnv`）是否已设置且值正确（不要把密钥发到聊天里）。',
+        '确认这个 Key 仍有效、有权限访问当前模型（是否被禁用/欠费/过期）。',
+        '更新环境变量后重启 DSH 让它生效，或临时切换到其他可用的模型 / provider。',
+      ],
+      needles: ['apiKeyEnv'],
+      envHints: true,
+    }
+  }
+
+  // 7. 上下文超限
+  if (has(/context[ _-]?length|maximum context|context_length_exceeded|too many tokens|token limit|prompt is too long|输入过长|上下文.{0,6}(超|上限)/)) {
+    ev('错误原文包含上下文长度超限特征')
+    ev(`错误码 ${code}`)
+    return {
+      id: 'context-length',
+      title: '上下文超出模型上限',
+      category: '会话上下文',
+      conclusion: '这段对话（含系统提示、历史消息与工具结果）已经超过当前模型的上下文窗口，模型无法接收。',
+      evidence,
+      steps: [
+        '新建一个会话继续，或让当前会话压缩/总结历史后再继续。',
+        '减少一次粘贴的内容（大文件、长日志先截断或分段发送）。',
+        '临时切换到上下文窗口更大的模型；也可以在插件配置里调小 `maxRecentEvents`。',
+      ],
+      needles: [],
+      envHints: false,
+    }
+  }
+
+  // 8. 模型不存在 / 不可用
+  if (code.toUpperCase() === 'MODEL_NOT_FOUND'
+    || has(/model.{0,24}(not found|does not exist|not available|unknown|不存在)|no such model|invalid model|模型.{0,6}不存在/)) {
+    ev('错误原文包含模型不存在 / 不可用特征')
+    ev(`错误码 ${code}`)
+    return {
+      id: 'model-not-found',
+      title: '模型不存在或不可用',
+      category: '本地配置',
+      conclusion: '配置里写的模型 id 在该 provider 下不存在或当前不可用（可能拼错，或该账号没有开通这个模型）。',
+      evidence,
+      steps: [
+        '核对配置里所有 `provider/model` 写法：默认模型（`agent-default-model`）、`repairModel`、`repairFallbackModels`。',
+        '确认该 provider 的模型列表里确实有这个模型 id，并换用该 provider 下可用的模型。',
+        '改完配置后重开会话重试。',
+      ],
+      needles: ['agent-default-model', 'repairModel', 'repairFallbackModels'],
+      envHints: false,
+    }
+  }
+
+  // 9. 限流 / 额度不足（429 / QUOTA）
+  if (code.toUpperCase() === 'RATE_LIMIT' || code.toUpperCase() === 'QUOTA' || statusNum === 429
+    || has(/rate.?limit|too many requests|\b429\b|quota|insufficient balance|余额不足|频率|请求过于频繁/)) {
+    const quota = has(/quota|insufficient|balance|余额|billing|欠费|额度/)
+    evidence.push(`错误码 ${code}${statusNum === statusNum ? `，HTTP 状态 ${status}` : ''}`)
+    evidence.push(quota ? '错误原文包含额度/余额不足特征' : '错误原文包含 429 / 限流特征')
+    if (quota) {
+      return {
+        id: 'quota',
+        title: '额度不足 / 配额用尽',
+        category: '账号与配额',
+        conclusion: '当前 provider 账号的额度、余额或套餐配额已经用完，服务拒绝继续提供模型调用。',
+        evidence,
+        steps: [
+          '检查该 provider 对应账号的余额 / 套餐 / Key 配额（例如百度千帆、DeepSeek 开放平台或本地网关的额度）。',
+          '充值、续订或更换有额度的 API Key / provider。',
+          '在额度恢复前，临时切换到其他可用模型或 provider。',
+        ],
+        needles: ['repairModel', 'agent-default-model'],
+        envHints: true,
+      }
+    }
+    return {
+      id: 'rate-limit',
+      title: '触发限流（429）',
+      category: '账号与配额',
+      conclusion: '请求过于频繁，触发了 provider / 网关的限流（429 Too Many Requests）。',
+      evidence,
+      steps: [
+        '等待 30–120 秒后重试（通常是短时限流）。',
+        '降低并发请求，或换一个轻量模型 / 其他 provider 的模型先继续。',
+        '频繁触发时检查该 provider 的限流规则或网关配置。',
+      ],
+      needles: ['repairModel', 'agent-default-model'],
+      envHints: false,
+    }
+  }
+
+  // 10. 模型服务端异常（5xx）
+  if (code.toUpperCase() === 'SERVER' || statusNum >= 500
+    || has(/internal server error|service unavailable|bad gateway|\b50[0234]\b|overloaded|服务器.{0,4}(错误|繁忙)/)) {
+    ev(`错误码 ${code}${statusNum === statusNum ? `，HTTP 状态 ${status}` : ''}`)
+    ev('错误原文包含 5xx / 服务端异常特征')
+    return {
+      id: 'provider-server',
+      title: '模型服务端异常（5xx）',
+      category: '网络 / 模型服务',
+      conclusion: '模型服务端返回了 5xx 错误：通常是 provider 临时故障、过载或网关异常，不是本地配置问题。',
+      evidence,
+      steps: [
+        '稍等片刻后重试；临时故障一般会自行恢复。',
+        '切换到其他 provider 或模型先继续工作。',
+        '如果该 provider 持续 5xx，先停用它并检查其服务状态/公告。',
+      ],
+      needles: ['baseURL'],
+      envHints: false,
+    }
+  }
+
+  return undefined
+}
+
+/**
+ * 校验被检修会话改动过的 DSH 配置文本（零依赖、只做能确定的结构校验）：
+ * - .json 必须能被 JSON.parse；
+ * - .yml/.yaml 不允许 Tab 缩进；每个 baseURL 必须是合法 http(s) URL，端口在 1–65535 且不是 fetch 禁用端口。
+ * @returns {{ problems: string[], urls: string[] }}
+ */
+function validateConfigText(path, text) {
+  const problems = []
+  const urls = []
+  if (text.trim() === '') return { problems: [`\`${path}\` 被清空`], urls }
+  const lower = path.toLowerCase()
+  if (lower.endsWith('.json')) {
+    try {
+      JSON.parse(text)
+    } catch (error) {
+      problems.push(`\`${path}\` 不是合法 JSON：${error instanceof Error ? error.message : String(error)}`)
+    }
+    return { problems, urls }
+  }
+  if (!lower.endsWith('.yml') && !lower.endsWith('.yaml')) return { problems, urls }
+  if (/^\t/m.test(text)) problems.push(`\`${path}\` 使用了 Tab 缩进（YAML 不允许 Tab）`)
+  const lines = text.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = /^\s*baseURL\s*:\s*(.*)$/.exec(lines[i])
+    if (!m) continue
+    let value = m[1].replace(/\s+#.*$/, '').trim()
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1).trim()
+    }
+    if (value === '') continue
+    let url
+    try {
+      url = new URL(value)
+    } catch {
+      problems.push(`\`${path}\` 第 ${i + 1} 行 baseURL 不是合法 URL：${value}`)
+      continue
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      problems.push(`\`${path}\` 第 ${i + 1} 行 baseURL 协议不受支持：${value}`)
+      continue
+    }
+    if (url.port !== '') {
+      const port = Number(url.port)
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        problems.push(`\`${path}\` 第 ${i + 1} 行 baseURL 端口非法：${url.port}`)
+      } else if (BLOCKED_PORTS.has(port)) {
+        problems.push(`\`${path}\` 第 ${i + 1} 行 baseURL 使用了被 fetch 规范禁用的端口 ${port}（会报 bad port）`)
+      }
+    }
+    urls.push(url.href)
+  }
+  return { problems, urls }
+}
+
+/** 轻量 TCP 连通性探测（只用于报告里的参考信息，不影响验证通过与否）。 */
+function probeTcp(host, port, timeoutMs) {
+  return new Promise((resolve) => {
+    let socket
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      try {
+        socket?.destroy()
+      } catch {
+        // ignore
+      }
+      resolve(result)
+    }
+    try {
+      socket = netConnect({ host, port })
+    } catch {
+      resolve('探测失败')
+      return
+    }
+    socket.setTimeout(timeoutMs, () => finish(`超时（${Math.round(timeoutMs / 1000)}s）`))
+    socket.once('connect', () => finish('可达'))
+    socket.once('error', (error) => finish(error && typeof error.code === 'string' ? `不可达（${error.code}）` : '不可达'))
+  })
+}
+
+/** 检修会话自身报错的大类：auth（同 provider 大概率都不可用）/ rate（优先换 provider）/ other。 */
+function classifyRepairFailure(failure) {
+  const code = String(failure?.code ?? '').toUpperCase()
+  const status = Number(failure?.status)
+  const text = `${code} ${oneLine(failure?.message ?? failure?.reason ?? '')}`.toLowerCase()
+  if (code === 'AUTH' || status === 401 || status === 403
+    || /invalid api key|incorrect api key|unauthorized|authentication|permission denied|forbidden/.test(text)) return 'auth'
+  if (code === 'RATE_LIMIT' || code === 'QUOTA' || status === 429
+    || /rate.?limit|too many requests|quota|insufficient balance/.test(text)) return 'rate'
+  return 'other'
 }
 
 // ---------------------------------------------------------------------------
@@ -417,6 +819,14 @@ export function apply(ctx, config) {
   const retentionDays = Math.max(0, Number(opts.retentionDays ?? DEFAULTS.retentionDays))
   const repairTimeoutMs = Math.max(0, Number(opts.repairTimeoutSec ?? DEFAULTS.repairTimeoutSec)) * 1000
   const notifyEnabled = opts.notify !== false
+  const quickTriageEnabled = opts.quickTriage !== false
+  const verifyRepairEnabled = opts.verifyRepair !== false
+  const verifyRetries = Math.min(5, Math.max(0, Math.floor(Number(opts.verifyRetries ?? DEFAULTS.verifyRetries))))
+  const verifyProbeMs = Math.max(0, Number(opts.verifyProbeSec ?? DEFAULTS.verifyProbeSec)) * 1000
+  const smartModelOrderEnabled = opts.smartModelOrder !== false
+  const maxRepairsPerSession = Math.max(0, Math.floor(Number(opts.maxRepairsPerSession ?? DEFAULTS.maxRepairsPerSession)))
+  const maxRepairsPerHour = Math.max(0, Math.floor(Number(opts.maxRepairsPerHour ?? DEFAULTS.maxRepairsPerHour)))
+  const breakerWindowMs = Math.max(0, Number(opts.breakerWindowSec ?? DEFAULTS.breakerWindowSec)) * 1000
   const sourceFollowupEnabled = opts.sourceFollowup === true
   const repairWorkspaceTitle = typeof opts.repairWorkspaceTitle === 'string' ? opts.repairWorkspaceTitle.trim() : ''
   const repairWorkspaceDir = typeof opts.repairWorkspaceDir === 'string' && opts.repairWorkspaceDir.trim() !== ''
@@ -435,6 +845,31 @@ export function apply(ctx, config) {
   const followupPending = new Map()
   /** 已占用的检修并发数。 */
   let active = 0
+  /** 本地快诊冷却：`sourceId:ruleId` -> 上次触发时间戳（同一会话同一类快诊不重复刷报告）。 */
+  const quickRuleHandled = new Map()
+  /** 熔断计数：每个来源会话的检修触发时间戳列表 / 全局触发时间戳列表。 */
+  const sessionTriggers = new Map()
+  const globalTriggers = []
+  /** 熔断通知防刷屏：sourceId -> 上次通知时间戳。 */
+  const lastBreakerNotice = new Map()
+  /** 上次成功的检修模型（持久化在 <reportDir>/state.json，用于 smartModelOrder 优先使用）。 */
+  const modelState = { lastGoodModel: '' }
+  try {
+    const raw = JSON.parse(readFileSync(join(reportDir, 'state.json'), 'utf8'))
+    if (raw && typeof raw.lastGoodModel === 'string') modelState.lastGoodModel = raw.lastGoodModel
+  } catch {
+    // 没有或损坏时忽略
+  }
+  const stateFile = join(reportDir, 'state.json')
+
+  function saveModelState() {
+    try {
+      mkdirSync(reportDir, { recursive: true })
+      writeFileSync(stateFile, `${JSON.stringify({ lastGoodModel: modelState.lastGoodModel, updatedAt: new Date().toISOString() }, null, 2)}\n`, 'utf8')
+    } catch {
+      // 状态写不进去只影响下次优先顺序，忽略
+    }
+  }
 
   function log(message) {
     const line = `[${new Date().toISOString()}] ${message}`
@@ -488,7 +923,27 @@ export function apply(ctx, config) {
           lastHandled.set(key, Math.max(lastHandled.get(key) ?? 0, time))
           cooldown += 1
         }
+        if (Number.isFinite(time) && typeof entry.sourceSessionId === 'string') {
+          // 模型检修的触发计入熔断（本地快诊不花 token，不计入全局/会话检修额度）。
+          if (typeof entry.repairSessionId === 'string' && entry.repairSessionId !== '' && bootTime - time < 3600000) {
+            globalTriggers.push(time)
+            if (breakerWindowMs > 0 && bootTime - time < breakerWindowMs) {
+              let list = sessionTriggers.get(entry.sourceSessionId)
+              if (list === undefined) {
+                list = []
+                sessionTriggers.set(entry.sourceSessionId, list)
+              }
+              list.push(time)
+            }
+          }
+          if (typeof entry.quickRule === 'string' && entry.quickRule !== '' && bootTime - time < cooldownMs) {
+            const ruleKey = `${entry.sourceSessionId}:${entry.quickRule}`
+            quickRuleHandled.set(ruleKey, Math.max(quickRuleHandled.get(ruleKey) ?? 0, time))
+          }
+        }
       }
+      globalTriggers.sort((a, b) => a - b)
+      for (const list of sessionTriggers.values()) list.sort((a, b) => a - b)
     } catch {
       // 历史文件损坏时忽略，不影响本次启动
     }
@@ -520,6 +975,57 @@ export function apply(ctx, config) {
       // 目录不可读时忽略
     }
     if (removed > 0) log(`已清理 ${removed} 份超过 ${retentionDays} 天的旧报告`)
+  }
+
+  // ---------------- 熔断（触发次数限制） ----------------
+
+  function pruneTriggers(now) {
+    while (globalTriggers.length > 0 && now - globalTriggers[0] >= 3600000) globalTriggers.shift()
+    if (breakerWindowMs <= 0) {
+      sessionTriggers.clear()
+      return
+    }
+    for (const [sid, list] of sessionTriggers) {
+      while (list.length > 0 && now - list[0] >= breakerWindowMs) list.shift()
+      if (list.length === 0) sessionTriggers.delete(sid)
+    }
+  }
+
+  function breakerReason(sourceId, now) {
+    pruneTriggers(now)
+    if (maxRepairsPerSession > 0 && breakerWindowMs > 0) {
+      const list = sessionTriggers.get(sourceId) ?? []
+      if (list.length >= maxRepairsPerSession) {
+        return `该会话 ${Math.round(breakerWindowMs / 1000)} 秒内已触发 ${list.length} 次检修（上限 ${maxRepairsPerSession}），已熔断`
+      }
+    }
+    if (maxRepairsPerHour > 0 && globalTriggers.length >= maxRepairsPerHour) {
+      return `过去 1 小时已触发 ${globalTriggers.length} 次检修（上限 ${maxRepairsPerHour}），已熔断`
+    }
+    return undefined
+  }
+
+  function recordTrigger(sourceId, now) {
+    globalTriggers.push(now)
+    if (breakerWindowMs > 0) {
+      let list = sessionTriggers.get(sourceId)
+      if (list === undefined) {
+        list = []
+        sessionTriggers.set(sourceId, list)
+      }
+      list.push(now)
+    }
+  }
+
+  function rollbackTrigger(sourceId, now) {
+    const gi = globalTriggers.lastIndexOf(now)
+    if (gi !== -1) globalTriggers.splice(gi, 1)
+    const list = sessionTriggers.get(sourceId)
+    if (list !== undefined) {
+      const li = list.lastIndexOf(now)
+      if (li !== -1) list.splice(li, 1)
+      if (list.length === 0) sessionTriggers.delete(sourceId)
+    }
   }
 
   /** 在 sessions 目录下找到该会话的目录（找不到返回空数组）。 */
@@ -591,6 +1097,261 @@ export function apply(ctx, config) {
       }
     }
     return []
+  }
+
+  // ---------------- 本地快诊：只读扫描 DSH 配置线索 ----------------
+
+  function configYmlFiles() {
+    const files = [join(dshHome, 'cordis.patch.yml')]
+    const profilesDir = join(dshHome, 'profiles')
+    try {
+      for (const entry of readdirSync(profilesDir)) {
+        const dir = join(profilesDir, entry)
+        try {
+          if (!statSync(dir).isDirectory()) continue
+        } catch {
+          continue
+        }
+        for (const fileName of ['cordis.patch.yml', 'cordis.yml']) {
+          const full = join(dir, fileName)
+          if (existsSync(full)) files.push(full)
+        }
+      }
+    } catch {
+      // 没有 profiles 目录时只扫描全局配置
+    }
+    return files
+  }
+
+  /** 在 DSH 的 YAML 配置里找出现过的线索字符串（端口、配置键等），返回「文件 第 N 行」提示；只读、不输出配置内容。 */
+  function scanConfigHints(needles) {
+    const hints = []
+    if (!Array.isArray(needles) || needles.length === 0) return hints
+    for (const file of configYmlFiles()) {
+      let lines
+      try {
+        const st = statSync(file)
+        if (!st.isFile() || st.size > 512 * 1024) continue
+        lines = readFileSync(file, 'utf8').split(/\r?\n/)
+      } catch {
+        continue
+      }
+      for (const needle of needles) {
+        if (typeof needle !== 'string' || needle === '') continue
+        const index = lines.findIndex((line) => line.includes(needle))
+        if (index !== -1) hints.push(`\`${file}\` 第 ${index + 1} 行包含 \`${needle}\``)
+      }
+    }
+    return [...new Set(hints)].slice(0, 8)
+  }
+
+  /** 列出配置里所有 apiKeyEnv 指向的环境变量是否在当前进程环境里存在（只报是否已设置，绝不输出值）。 */
+  function apiKeyEnvHints() {
+    const names = new Set()
+    for (const file of configYmlFiles()) {
+      let text
+      try {
+        const st = statSync(file)
+        if (!st.isFile() || st.size > 512 * 1024) continue
+        text = readFileSync(file, 'utf8')
+      } catch {
+        continue
+      }
+      const re = /apiKeyEnv\s*:\s*([A-Za-z_][A-Za-z0-9_]*)/g
+      let match
+      while ((match = re.exec(text)) !== null) names.add(match[1])
+    }
+    return [...names].slice(0, 8).map((name) => (
+      process.env[name] ? `环境变量 \`${name}\`：已设置` : `环境变量 \`${name}\`：当前进程未检测到（可能缺失）`
+    ))
+  }
+
+  // ---------------- 自动验证：检修前后快照 / 校验 / 回滚 ----------------
+
+  function collectSnapshotPaths() {
+    const paths = []
+    const add = (p) => {
+      if (!paths.includes(p)) paths.push(p)
+    }
+    add(join(dshHome, 'cordis.patch.yml'))
+    add(join(dshHome, 'settings.yaml'))
+    const profilesDir = join(dshHome, 'profiles')
+    try {
+      for (const entry of readdirSync(profilesDir)) {
+        const dir = join(profilesDir, entry)
+        try {
+          if (!statSync(dir).isDirectory()) continue
+        } catch {
+          continue
+        }
+        for (const fileName of ['cordis.patch.yml', 'cordis.yml', 'package.json', 'pnpm-workspace.yaml']) {
+          add(join(dir, fileName))
+        }
+      }
+    } catch {
+      // 没有 profiles 目录时只快照全局配置
+    }
+    return paths
+  }
+
+  function takeConfigSnapshot() {
+    const snapshot = new Map()
+    for (const p of collectSnapshotPaths()) {
+      let entry
+      try {
+        const st = statSync(p)
+        if (!st.isFile()) continue
+        if (st.size > 512 * 1024) entry = { exists: true, skipped: true }
+        else entry = { exists: true, content: readFileSync(p, 'utf8') }
+      } catch {
+        entry = { exists: false }
+      }
+      snapshot.set(p, entry)
+    }
+    return snapshot
+  }
+
+  async function verifyConfigs(snapshot) {
+    const changes = []
+    for (const [p, before] of snapshot) {
+      if (before.skipped) continue
+      let now = null
+      try {
+        const st = statSync(p)
+        if (st.isFile()) now = readFileSync(p, 'utf8')
+      } catch {
+        now = null
+      }
+      if (!before.exists && now === null) continue
+      if (before.exists && now !== null && before.content === now) continue
+      const change = !before.exists ? 'added' : (now === null ? 'deleted' : 'modified')
+      changes.push({ path: p, change, before, after: now })
+    }
+    const problems = []
+    const probes = []
+    if (changes.length === 0) return { status: 'skipped', changes, problems, probes }
+    for (const item of changes) {
+      if (item.after === null) {
+        problems.push(`\`${item.path}\` 被删除`)
+        continue
+      }
+      const checked = validateConfigText(item.path, item.after)
+      problems.push(...checked.problems)
+      if (verifyProbeMs > 0 && checked.urls.length > 0) {
+        const beforeUrls = new Set(
+          item.before.exists && typeof item.before.content === 'string'
+            ? validateConfigText(item.path, item.before.content).urls
+            : [],
+        )
+        for (const href of checked.urls.slice(0, 3)) {
+          if (beforeUrls.has(href)) continue
+          if (probes.length >= 3) break
+          try {
+            const url = new URL(href)
+            const host = url.hostname.replace(/^\[|\]$/g, '')
+            const port = Number(url.port !== '' ? url.port : (url.protocol === 'https:' ? 443 : 80))
+            const result = await probeTcp(host, port, verifyProbeMs)
+            probes.push({ url: href, result })
+          } catch {
+            // 地址合法性已由 validateConfigText 判定
+          }
+        }
+      }
+    }
+    return { status: problems.length > 0 ? 'failed' : 'passed', changes, problems, probes }
+  }
+
+  function rollbackConfigs(snapshot, changes) {
+    let restored = 0
+    for (const item of changes) {
+      const before = snapshot.get(item.path)
+      if (before === undefined) continue
+      try {
+        if (before.exists && typeof before.content === 'string') {
+          writeFileSync(item.path, before.content, 'utf8')
+          restored += 1
+        } else if (!before.exists && existsSync(item.path)) {
+          unlinkSync(item.path)
+          restored += 1
+        }
+      } catch (error) {
+        log(`回滚 ${item.path} 失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return restored
+  }
+
+  function formatVerificationSection(verification, retriesUsed) {
+    if (verification === undefined) return []
+    const labels = { passed: '通过', failed: '未通过', skipped: '无需验证（未修改 DSH 配置文件）', error: '验证过程出错' }
+    const result = labels[verification.status] ?? verification.status
+    const lines = [
+      '',
+      '## 自动验证（dsh-error-autofix）',
+      '',
+      `- 结果：${result}${verification.rolledBack ? '，已回滚为检修前内容' : ''}${retriesUsed > 0 ? `（检修会话已重试 ${retriesUsed} 次）` : ''}`,
+    ]
+    if (verification.changes.length > 0) {
+      lines.push('- 修改的配置文件：')
+      const names = { modified: '修改', added: '新增', deleted: '删除' }
+      for (const item of verification.changes) lines.push(`  - \`${item.path}\`（${names[item.change] ?? item.change}）`)
+    }
+    if (verification.problems.length > 0) {
+      lines.push('- 问题：')
+      for (const problem of verification.problems) lines.push(`  - ${problem}`)
+    }
+    if (verification.probes.length > 0) {
+      lines.push('- 连通性探测（仅供参考，不影响验证通过与否）：')
+      for (const probe of verification.probes) lines.push(`  - \`${probe.url}\` → ${probe.result}`)
+    }
+    return lines
+  }
+
+  // ---------------- 本地快诊：报告 ----------------
+
+  function quickReportText(quick, info) {
+    const lines = [
+      `<!-- 由 dsh-error-autofix 创建于 ${new Date().toISOString()} -->`,
+      '# 本地快诊结果（未调用模型）',
+      '',
+      `- 来源会话：\`${info.sourceId}\``,
+      `- 工作目录：\`${info.cwd}\``,
+      `- 触发事件：\`turn/end\`（第 ${info.turn} 轮）`,
+      `- 错误码：\`${info.code}\``,
+      `- 错误原文：${fenceSafe(info.message)}`,
+      `- 根因分类：${quick.category}`,
+      `- 命中规则：\`${quick.id}\`（本地确定性判断，毫秒级返回）`,
+      info.sessionLog !== '' ? `- 来源会话日志：\`${info.sessionLog}\`` : '- 来源会话日志：（未找到）',
+      '',
+      '## 结论',
+      '',
+      quick.conclusion,
+      '',
+      '## 证据',
+      '',
+      ...quick.evidence.map((item) => `- ${item}`),
+      '',
+      '## 建议操作',
+      '',
+      ...quick.steps.map((step, index) => `${index + 1}. ${step}`),
+    ]
+    if (info.hints.length > 0) {
+      lines.push('', '## 相关配置位置', '', ...info.hints.map((hint) => `- ${hint}`))
+    }
+    lines.push(
+      '',
+      '## 已做修改',
+      '',
+      '无（本地快诊不会改动任何文件或配置）',
+      '',
+      '## 验证结果',
+      '',
+      '未执行（本地快诊不调用模型、不改配置；按建议处理后请重新发起对话确认）',
+      '',
+      '> 如果按以上步骤处理后仍然失败，或希望模型深入排查：把插件配置 `quickTriage` 设为 `false` 后重试，插件会新建检修会话交给模型分析。',
+      '',
+    )
+    return lines.join('\n')
   }
 
   /**
@@ -702,8 +1463,8 @@ export function apply(ctx, config) {
       notify('dsh-error-autofix：检修提示词发送失败', `${state.code}：检修会话未接受提示词`)
       return
     }
-    if (state.attempt > 0) {
-      log(`检修会话 ${state.repairId} 已用 ${modelLabel(state.plan[state.attempt])} 重发提示词（第 ${state.attempt + 1} 次尝试）`)
+    if (state.tries > 1) {
+      log(`检修会话 ${state.repairId} 已用 ${modelLabel(state.plan[state.attempt])} 重发提示词（第 ${state.tries} 次尝试）`)
     } else {
       log(`已为 ${state.sourceId}（${state.code}）新建检修会话 ${state.repairId}；报告：${state.reportFile}`)
     }
@@ -741,44 +1502,142 @@ export function apply(ctx, config) {
     }
   }
 
-  /** 检修会话自己的 turn/end：成功则收尾，报错则沿模型链切换重试，链用尽则标记“检修未完成”。 */
+  /** 检修会话正常结束后的收尾：自动验证改动过的配置 → 未通过则回滚并让同一会话重试 → 通过/最终失败都写报告 footer。 */
+  async function finishRepair(state, reason) {
+    let verification
+    if (verifyRepairEnabled && state.snapshot !== undefined) {
+      try {
+        verification = await verifyConfigs(state.snapshot)
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        log(`自动验证出错：${detail}`)
+        verification = { status: 'error', changes: [], problems: [detail], probes: [] }
+      }
+      state.lastVerification = verification
+    }
+
+    if (verification !== undefined && verification.status === 'failed') {
+      const restored = rollbackConfigs(state.snapshot, verification.changes)
+      verification.rolledBack = restored > 0
+      const problemText = verification.problems.join('；')
+      await appendNote(state.reportFile, [
+        '',
+        `### 自动验证未通过${verification.rolledBack ? '（已自动回滚）' : ''}`,
+        '',
+        `- 问题：${problemText}`,
+        `- 时间：${new Date().toISOString()}`,
+        '',
+      ].join('\n'))
+      log(`检修会话 ${state.repairId} 的改动未通过自动验证：${problemText}${verification.rolledBack ? '（已回滚）' : ''}`)
+      if (state.verifyAttempts < verifyRetries) {
+        state.verifyAttempts += 1
+        const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+        if (controller && typeof controller.prompt === 'function') {
+          const files = verification.changes.map((item) => item.path).join('、') || '（无）'
+          const retryText = [
+            '【自动验证未通过】你刚才对 DSH 配置的修改没有通过 dsh-error-autofix 的本地自动验证，插件已把文件自动回滚为修改前的内容。',
+            `失败原因：${problemText}`,
+            `涉及文件（已回滚）：${files}`,
+            '请根据以上原因重新检查并修正（仍然遵守最小修改、改前备份的原则），修正后把最终报告写入同一报告文件并给出简短摘要。',
+          ].join('\n')
+          try {
+            const receipt = await controller.prompt({
+              requestId: randomUUID(),
+              sessionId: state.repairId,
+              mode: 'queue',
+              content: [{ type: 'text', text: retryText }],
+            }, new AbortController().signal)
+            if (receipt && receipt.accepted === true) {
+              state.lastAssistantText = ''
+              log(`已让检修会话 ${state.repairId} 重试修正（第 ${state.verifyAttempts} 次）`)
+              notify('dsh-error-autofix：验证未通过，已回滚并重试', `${state.code}：${problemText.slice(0, 120)}`)
+              return
+            }
+            log(`验证未通过后的重试提示词未被接受：${stringify(receipt)}`)
+          } catch (error) {
+            log(`验证未通过后发送重试提示词失败：${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      }
+    }
+
+    releaseSlot(state)
+    repairStates.delete(state.repairId)
+
+    // 记住这次成功的模型，下次检修优先用它（smartModelOrder）。
+    if (smartModelOrderEnabled) {
+      const used = state.plan[state.attempt]
+      const label = used ? used.label : '__default__'
+      if (modelState.lastGoodModel !== label) {
+        modelState.lastGoodModel = label
+        saveModelState()
+      }
+    }
+
+    const summary = redactSecrets(oneLine(state.lastAssistantText ?? '')).slice(0, 600)
+    const footer = [
+      '',
+      '---',
+      '## 后续行动（dsh-error-autofix 自动附上）',
+      '',
+      `- 检修会话：\`${state.repairId}\``,
+      `- 报告文件：\`${state.reportFile}\``,
+      `- 结束原因：\`${reason?.kind ?? 'unknown'}\`，时间：${new Date().toISOString()}`,
+      '- 继续追问：直接打开上面的检修会话；回滚改动：见报告「已做修改」里的备份路径。',
+      ...formatVerificationSection(state.lastVerification, state.verifyAttempts),
+      '',
+    ]
+    if (summary !== '') {
+      footer.push('### 检修结论摘要', '', fenceSafe(redactSecrets(state.lastAssistantText.trim()).slice(0, 600)), '')
+    }
+    await appendNote(state.reportFile, footer.join('\n'))
+    const failed = verification !== undefined && verification.status !== 'passed' && verification.status !== 'skipped'
+    log(`检修完成：${state.repairId}（${reason?.kind ?? 'unknown'}）；报告：${state.reportFile}`)
+    notify(
+      failed ? 'dsh-error-autofix：检修完成（自动验证未通过，已回滚）' : 'dsh-error-autofix：检修完成',
+      `${state.code}${summary !== '' ? ` — ${summary}` : ''}`,
+    )
+    const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
+    if (sourceFollowupEnabled && summary !== '' && controller) {
+      await sendSourceFollowup(controller, state, summary)
+    }
+  }
+
+  /** 检修会话自己的 turn/end：成功则收尾（含自动验证），报错则沿模型链切换重试，链用尽则标记“检修未完成”。 */
   async function handleRepairTurnEnd(session, event) {
     const state = repairStates.get(session.id)
     if (state === undefined) return
     const reason = event.data && event.data.reason
     if (!reason || reason.kind !== 'error') {
-      releaseSlot(state)
-      repairStates.delete(session.id)
-      const summary = oneLine(state.lastAssistantText ?? '').slice(0, 600)
-      const footer = [
-        '',
-        '---',
-        '## 后续行动（dsh-error-autofix 自动附上）',
-        '',
-        `- 检修会话：\`${state.repairId}\``,
-        `- 报告文件：\`${state.reportFile}\``,
-        `- 结束原因：\`${reason?.kind ?? 'unknown'}\`，时间：${new Date().toISOString()}`,
-        '- 继续追问：直接打开上面的检修会话；回滚改动：见报告「已做修改」里的备份路径。',
-        '',
-      ]
-      if (summary !== '') footer.push('### 检修结论摘要', '', fenceSafe(state.lastAssistantText.trim().slice(0, 600)), '')
-      await appendNote(state.reportFile, footer.join('\n'))
-      log(`检修完成：${state.repairId}（${reason?.kind ?? 'unknown'}）；报告：${state.reportFile}`)
-      notify('dsh-error-autofix：检修完成', `${state.code}${summary !== '' ? ` — ${summary}` : ''}`)
-      const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
-      if (sourceFollowupEnabled && summary !== '' && controller) {
-        await sendSourceFollowup(controller, state, summary)
-      }
+      await finishRepair(state, reason)
       return
     }
-    const failure = reason.error && typeof reason.error === 'object' ? reason.error : { code: 'UNKNOWN', message: String(reason.error ?? '未知错误') }
-    const detail = `${failure.code ?? 'UNKNOWN'}: ${oneLine(failure.message ?? failure.reason ?? '')}`
-    const nextIndex = state.attempt + 1
-    if (nextIndex < state.plan.length) {
-      const next = state.plan[nextIndex]
-      state.attempt = nextIndex
-      log(`检修会话 ${session.id} 第 ${nextIndex} 次尝试失败（${detail}），改用 ${modelLabel(next)} 重试`)
-      await appendNote(state.reportFile, `\n### 检修会话第 ${nextIndex} 次尝试失败，改用 \`${modelLabel(next)}\` 重试\n\n\`\`\`text\n${detail}\n\`\`\`\n`)
+    const failure = reason.error && typeof reason.error === 'object'
+      ? reason.error
+      : { code: 'UNKNOWN', message: String(reason.error ?? '未知错误') }
+    const detail = redactSecrets(`${failure.code ?? 'UNKNOWN'}: ${oneLine(failure.message ?? failure.reason ?? '')}`)
+    const remaining = []
+    for (let i = state.attempt + 1; i < state.plan.length; i += 1) remaining.push({ entry: state.plan[i], index: i })
+    if (remaining.length > 0) {
+      // 更聪明的模型选择：认证失败 / 限流时优先尝试不同 provider 的候选模型，避免在同一 provider 上连续撞墙。
+      let ordered = remaining
+      const failedProvider = state.currentProvider
+      const kind = classifyRepairFailure(failure)
+      if (failedProvider !== undefined && (kind === 'auth' || kind === 'rate')) {
+        const different = remaining.filter((item) => item.entry === null || item.entry.provider !== failedProvider)
+        const same = remaining.filter((item) => !(item.entry === null || item.entry.provider !== failedProvider))
+        if (different.length > 0 && same.length > 0) {
+          ordered = [...different, ...same]
+          log(`检修会话 ${session.id} 失败类型 ${kind}，优先尝试其他 provider 的候选模型`)
+        }
+      }
+      const chosen = ordered[0]
+      const next = chosen.entry
+      const failedTry = state.tries
+      state.tries = failedTry + 1
+      state.attempt = chosen.index
+      log(`检修会话 ${session.id} 第 ${failedTry} 次尝试失败（${detail}），改用 ${modelLabel(next)} 重试`)
+      await appendNote(state.reportFile, `\n### 检修会话第 ${failedTry} 次尝试失败，改用 \`${modelLabel(next)}\` 重试\n\n\`\`\`text\n${detail}\n\`\`\`\n`)
       const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
       if (next && controller && typeof controller.selectModel === 'function') {
         try {
@@ -787,6 +1646,7 @@ export function apply(ctx, config) {
           log(`切换重试模型失败（${next.label}）：${error instanceof Error ? error.message : String(error)}`)
         }
       }
+      state.currentProvider = next ? next.provider : undefined
       if (controller && typeof controller.prompt === 'function') {
         await deliverPrompt(controller, state)
       } else {
@@ -817,7 +1677,7 @@ export function apply(ctx, config) {
     const code = typeof failure.code === 'string' ? failure.code : 'UNKNOWN'
     const sourceId = session.id
     const now = Date.now()
-    const message = oneLine(failure.message ?? failure.reason ?? '(无原文)').slice(0, 800)
+    const message = redactSecrets(oneLine(failure.message ?? failure.reason ?? '(无原文)')).slice(0, 800)
     const status = failure.status ?? '无'
     const dedupeKey = dedupeKeyOf(sourceId, code, status, message)
 
@@ -826,6 +1686,70 @@ export function apply(ctx, config) {
       log(`跳过 ${sourceId}（${code}）：同一错误冷却中`)
       return
     }
+
+    // 本地快诊：常见且根因明确的错误直接出确定性报告，不新建会话、不调用模型。
+    const quick = quickTriageEnabled ? quickDiagnose(code, message, status) : undefined
+    if (quick !== undefined) {
+      const ruleKey = `${sourceId}:${quick.id}`
+      const lastRule = quickRuleHandled.get(ruleKey)
+      if (lastRule !== undefined && now - lastRule < cooldownMs) {
+        log(`跳过 ${sourceId}（${code}）：本地快诊 ${quick.id} 冷却中`)
+        return
+      }
+      quickRuleHandled.set(ruleKey, now)
+      lastHandled.set(dedupeKey, now)
+      try {
+        const cwd = typeof session.header?.cwd === 'string' && session.header.cwd !== ''
+          ? session.header.cwd
+          : process.cwd()
+        const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
+        await mkdir(reportDir, { recursive: true })
+        const reportFile = join(reportDir, `${sourceId}-${stamp}.md`)
+        const hints = scanConfigHints(quick.needles)
+        if (quick.envHints) hints.push(...apiKeyEnvHints())
+        const sessionLog = locateSessionLog(sourceId)
+        await writeFile(reportFile, quickReportText(quick, {
+          sourceId,
+          cwd,
+          turn: event.data?.turn ?? '?',
+          code,
+          message,
+          sessionLog,
+          hints: [...new Set(hints)].slice(0, 10),
+        }), 'utf8')
+        await appendFile(historyFile, `${JSON.stringify({
+          time: new Date(now).toISOString(),
+          sourceSessionId: sourceId,
+          repairSessionId: null,
+          code,
+          status: failure.status ?? null,
+          dedupeKey,
+          mode: 'quick',
+          quickRule: quick.id,
+          message,
+          reportFile,
+          repairWorkspace: null,
+        })}\n`, 'utf8')
+        log(`本地快诊 ${sourceId}（${code}）：${quick.title}；报告：${reportFile}`)
+        notify('dsh-error-autofix：本地快诊', `${quick.title}：${message || '(无原文)'}`)
+      } catch (error) {
+        log(`本地快诊写报告失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+      return
+    }
+
+    // 熔断：限制同一会话与全局的检修触发次数，避免模型连续报错时反复烧 token。
+    const breaker = breakerReason(sourceId, now)
+    if (breaker !== undefined) {
+      log(`跳过 ${sourceId}（${code}）：${breaker}`)
+      const lastNotice = lastBreakerNotice.get(sourceId) ?? 0
+      if (now - lastNotice >= 60 * 1000) {
+        lastBreakerNotice.set(sourceId, now)
+        notify('dsh-error-autofix：已触发熔断', `${code}：${breaker}`)
+      }
+      return
+    }
+
     if (active >= maxConcurrent) {
       log(`跳过 ${sourceId}（${code}）：已有 ${active} 个检修会话在运行`)
       return
@@ -838,6 +1762,7 @@ export function apply(ctx, config) {
     }
 
     lastHandled.set(dedupeKey, now)
+    recordTrigger(sourceId, now)
     active += 1
     let state = null
     let createdSession = false
@@ -848,6 +1773,8 @@ export function apply(ctx, config) {
       const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
       await mkdir(reportDir, { recursive: true })
       const reportFile = join(reportDir, `${sourceId}-${stamp}.md`)
+      // 检修开始前对 DSH 配置文件做内存快照（改动后由 verifyConfigs 校验，未通过可自动回滚）。
+      const snapshot = verifyRepairEnabled ? takeConfigSnapshot() : undefined
 
       // 检修工作区分组：让检修会话出现在侧栏「报错检修」工作区下，而不是混进来源项目。
       let workspace
@@ -914,14 +1841,26 @@ export function apply(ctx, config) {
         log(`检修会话 ${repairId} 已归入工作区「${workspace.title}」`)
       }
 
-      const plan = buildModelPlan()
+      let plan = buildModelPlan()
+      if (smartModelOrderEnabled && modelState.lastGoodModel !== '' && plan.length > 1) {
+        const goodIndex = plan.findIndex((entry) => (entry ? entry.label : '__default__') === modelState.lastGoodModel)
+        if (goodIndex > 0) {
+          const good = plan[goodIndex]
+          plan = [good, ...plan.slice(0, goodIndex), ...plan.slice(goodIndex + 1)]
+          log(`按上次成功记录优先使用检修模型 ${modelLabel(good)}`)
+        }
+      }
       const first = plan[0] ?? null
+      const defaultModel = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+      const previousDefault = defaultModel && typeof defaultModel.currentSelection === 'function'
+        ? defaultModel.currentSelection()
+        : undefined
+      let currentProvider = first === null ? undefined : first.provider
+      if (first === null && previousDefault && typeof previousDefault.provider === 'string') {
+        currentProvider = previousDefault.provider
+      }
       if (first !== null && typeof controller.selectModel === 'function') {
-        // selectModel 会把所选模型保存成用户「默认模型」；先记下原默认模型，切完再恢复，避免污染日常对话。
-        const defaultModel = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
-        const previousDefault = defaultModel && typeof defaultModel.currentSelection === 'function'
-          ? defaultModel.currentSelection()
-          : undefined
+        // selectModel 会把所选模型保存成用户「默认模型」；下面 finally 里会恢复原默认模型，避免污染日常对话。
         try {
           await controller.selectModel({ sessionId: repairId, provider: first.provider, model: first.model })
           log(`检修会话模型已设为 ${first.label}（模型链：${plan.map(modelLabel).join(' → ')}）`)
@@ -948,6 +1887,11 @@ export function apply(ctx, config) {
         reportFile,
         plan,
         attempt: 0,
+        tries: 1,
+        currentProvider,
+        snapshot,
+        verifyAttempts: 0,
+        lastVerification: undefined,
         released: false,
         timer: null,
         lastAssistantText: '',
@@ -1004,6 +1948,7 @@ export function apply(ctx, config) {
     } catch (error) {
       if (!createdSession) {
         lastHandled.delete(dedupeKey)
+        rollbackTrigger(sourceId, now)
         active = Math.max(0, active - 1)
       } else if (state !== null) {
         releaseSlot(state)
@@ -1049,5 +1994,5 @@ export function apply(ctx, config) {
     }
   })
 
-  log(`已启用（模式 ${mode}，冷却 ${Math.round(cooldownMs / 1000)}s，并发上限 ${maxConcurrent}，模型链 ${buildModelPlan().map(modelLabel).join(' → ')}，通知 ${notifyEnabled ? '开' : '关'}，回写来源会话 ${sourceFollowupEnabled ? '开' : '关'}，工作区分组 ${repairWorkspaceTitle === '' ? '关' : `「${repairWorkspaceTitle}」(${repairWorkspaceDir})`}，报告目录 ${reportDir}）`)
+  log(`已启用（模式 ${mode}，冷却 ${Math.round(cooldownMs / 1000)}s，并发上限 ${maxConcurrent}，模型链 ${buildModelPlan().map(modelLabel).join(' → ')}，通知 ${notifyEnabled ? '开' : '关'}，回写来源会话 ${sourceFollowupEnabled ? '开' : '关'}，本地快诊 ${quickTriageEnabled ? '开' : '关'}，自动验证 ${verifyRepairEnabled ? `开（重试 ${verifyRetries} 次）` : '关'}，熔断 ${maxRepairsPerSession > 0 || maxRepairsPerHour > 0 ? `${maxRepairsPerSession}/${maxRepairsPerHour}` : '关'}，智能模型排序 ${smartModelOrderEnabled ? '开' : '关'}，工作区分组 ${repairWorkspaceTitle === '' ? '关' : `「${repairWorkspaceTitle}」(${repairWorkspaceDir})`}，报告目录 ${reportDir}）`)
 }

@@ -25,5 +25,13 @@
         repairFallbackModels: [] # 检修模型链：检修会话自己报错时依次切换重试（provider/model 列表）
         notify: true             # 检修开始 / 完成 / 失败时弹系统通知
         sourceFollowup: false    # 检修完成后把结论摘要回写进来源会话（会触发来源会话再跑一轮模型）
+        quickTriage: true        # 本地快诊：常见明确错误（端口非法/连接被拒/401/429/上下文超限/5xx 等）直接出报告，不调用模型
+        maxRepairsPerSession: 3  # 熔断：同一来源会话在 breakerWindowSec 内最多触发几次检修（0 = 不限制）
+        maxRepairsPerHour: 12    # 熔断：全局每 1 小时最多触发几次检修（0 = 不限制）
+        breakerWindowSec: 1800   # 每会话熔断统计窗口（秒）
+        verifyRepair: true       # 检修结束后自动验证被改动过的 DSH 配置；未通过自动回滚并让检修会话重试
+        verifyRetries: 1         # 自动验证未通过时最多重试几次（0 = 不重试，直接回滚）
+        verifyProbeSec: 2        # 验证时对新增/改动的 baseURL 做 TCP 连通性探测的超时秒数（0 = 不探测）
+        smartModelOrder: true    # 记住上次成功的检修模型并优先使用；检修会话认证/限流失败时优先换 provider
         repairWorkspaceTitle: 报错检修 # 检修会话在侧栏归入的工作区分组标题；留空 = 不分组，沿用来源目录
         repairWorkspaceDir: ''   # 检修工作区目录，留空 = <reportDir>/workspace
