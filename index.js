@@ -1,6 +1,6 @@
 /**
  * dsh-error-autofix — DeepSeek Harness 插件
- * v0.4.0
+ * v0.4.1
  *
  * 当对话以报错结束（durable 事件 turn/end 且 reason.kind === 'error'）时，
  * 自动通过宿主自带的 sessionController 新建一个「检修会话」（和点“新建会话”等价），
@@ -20,11 +20,14 @@
  * - v0.4.0：进入提示词/报告/历史的文本先做密钥脱敏；常见明确错误走本地快诊（不调用模型）；
  *   同会话 / 全局触发次数熔断；检修结束后自动验证改过的 DSH 配置（失败自动回滚并让检修会话重试一次）；
  *   记住上次成功的检修模型并优先使用，检修会话报错时优先换到不同 provider 的候选模型。
+ * - v0.4.1：检修模型切换只作用于单个检修会话（agent.model.select），不再改写用户默认模型；
+ *   报告由插件自己落盘（检修会话把完整报告作为最终回答输出），可选 repairPermissionPreset 给检修会话单独设权限预设；
+ *   修复异常路径并发名额泄漏；旧报告清理只删除带插件标记的文件。
  */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { connect as netConnect } from 'node:net'
 import { homedir } from 'node:os'
@@ -75,6 +78,9 @@ const DEFAULTS = {
   verifyProbeSec: 2,
   // 记住上次成功的检修模型，下次检修优先用它（避免每次都先撞已知不可用的模型）。
   smartModelOrder: true,
+  // 只给检修会话设置的权限预设名称（例如 "danger-full-access"）；留空 = 不改动宿主默认权限。
+  // 干净安装的 DSH 默认是 workspace-write + ask，检修会话在另一个工作区里看不到审批，需要时用此项放开。
+  repairPermissionPreset: '',
 }
 
 const MODEL_PATTERN = /^[^\s/]+\/\S+$/
@@ -113,10 +119,10 @@ const DEFAULT_PROMPT_TEMPLATE = `你是 DSH 故障检修助手。一个对话刚
    - 来源会话的历史记录（会话 ID 见上）。
 2. 根因分类：provider 侧（AUTH / QUOTA / RATE_LIMIT / SERVER / TIMEOUT / TRANSPORT）、本地配置（默认模型、预设、插件配置、环境变量缺失）、插件或 MCP、上下文长度、其他。
 3. 修复：只有当根因明确属于本地配置、且改动可回滚时才动手（例如修正失效的默认模型或预设 id、修正插件配置）；改前必须先备份原文件。其他情况只给建议，不要改文件。
-4. 禁止：改动 DSH 安装目录和 node_modules；删除会话日志；输出任何密钥或令牌；执行破坏性命令（如删除目录、git reset --hard）。
+4. 禁止：改动 DSH 安装目录和 node_modules；删除会话日志；在回答、报告或命令输出里写出任何密钥或令牌（配置里的 apiKey 只用于判断是否存在，不要复述其值）；执行破坏性命令（如删除目录、git reset --hard）。
 
 【输出】
-把最终报告写入文件：{{reportFile}}（覆盖写入 Markdown），并在回答里给出不超过 10 行的摘要，格式如下：
+把最终报告直接作为你的最终回答输出（Markdown 文本），插件会自动把它写入报告文件 {{reportFile}}；不要自己写报告文件。格式如下：
 ## 结论（一句话）
 ## 根因分类
 ## 证据（错误码、日志位置或配置片段）
@@ -195,6 +201,7 @@ export function validateConfig(input) {
       case 'promptTemplate':
       case 'repairWorkspaceTitle':
       case 'repairWorkspaceDir':
+      case 'repairPermissionPreset':
         if (typeof value !== 'string') issues.push({ message: `${key} 必须是字符串`, path: [key] })
         else values[key] = value
         break
@@ -260,6 +267,25 @@ export function redactSecrets(value) {
   let text = String(value ?? '')
   for (const [re, sub] of SECRET_PATTERNS) text = text.replace(re, sub)
   return text
+}
+
+/** 插件写入每份报告第一行的标记；清理旧报告时用它区分「本插件生成的文件」和用户自己的 Markdown。 */
+const REPORT_MARKER = '<!-- 由 dsh-error-autofix 创建于 '
+/** 读取文件开头最多 64 个字符（用于校验报告标记）。 */
+function readReportHead(full) {
+  let fd
+  try {
+    fd = openSync(full, 'r')
+    const buf = Buffer.alloc(64)
+    const n = readSync(fd, buf, 0, buf.length, 0)
+    return buf.toString('utf8', 0, n)
+  } catch {
+    return ''
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* 忽略关闭失败 */ }
+    }
+  }
 }
 
 /** fetch 规范禁止连接的端口（WHATWG bad ports），baseURL 用了这些端口请求会在发出前失败。 */
@@ -832,6 +858,7 @@ export function apply(ctx, config) {
   const repairWorkspaceDir = typeof opts.repairWorkspaceDir === 'string' && opts.repairWorkspaceDir.trim() !== ''
     ? opts.repairWorkspaceDir.trim()
     : join(reportDir, 'workspace')
+  const repairPermissionPreset = typeof opts.repairPermissionPreset === 'string' ? opts.repairPermissionPreset.trim() : ''
 
   /** 由本插件创建的检修会话（含历史恢复的）；它们自身报错时不再触发新检修（防止无限递归）。 */
   const repairSessions = new Set()
@@ -952,27 +979,31 @@ export function apply(ctx, config) {
     }
   }
 
-  /** 清理超过 retentionDays 天的旧 .md 报告（只动本插件报告目录里的 Markdown）。 */
+  /** 清理超过 retentionDays 天的旧 .md 报告（只删除本插件创建的、首行带标记的文件）。 */
   function cleanupOldReports() {
     if (!(retentionDays > 0)) return
     const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000
     let removed = 0
+    let names = []
     try {
-      for (const fileName of readdirSync(reportDir)) {
-        if (!fileName.endsWith('.md')) continue
-        const full = join(reportDir, fileName)
-        try {
-          const st = statSync(full)
-          if (st.isFile() && st.mtimeMs < cutoff) {
-            unlinkSync(full)
-            removed += 1
-          }
-        } catch {
-          // 单个文件失败不影响其它文件
-        }
-      }
+      names = readdirSync(reportDir)
     } catch {
       // 目录不可读时忽略
+      return
+    }
+    for (const fileName of names) {
+      if (!fileName.endsWith('.md')) continue
+      const full = join(reportDir, fileName)
+      try {
+        const st = statSync(full)
+        if (!st.isFile() || st.mtimeMs >= cutoff) continue
+        // 只删本插件生成的报告：首行必须是插件写入的标记，避免误删 reportDir 里的其他 Markdown。
+        if (!readReportHead(full).startsWith(REPORT_MARKER)) continue
+        unlinkSync(full)
+        removed += 1
+      } catch {
+        // 单个文件失败不影响其它文件
+      }
     }
     if (removed > 0) log(`已清理 ${removed} 份超过 ${retentionDays} 天的旧报告`)
   }
@@ -1311,7 +1342,7 @@ export function apply(ctx, config) {
 
   function quickReportText(quick, info) {
     const lines = [
-      `<!-- 由 dsh-error-autofix 创建于 ${new Date().toISOString()} -->`,
+      `${REPORT_MARKER}${new Date().toISOString()} -->`,
       '# 本地快诊结果（未调用模型）',
       '',
       `- 来源会话：\`${info.sourceId}\``,
@@ -1409,6 +1440,81 @@ export function apply(ctx, config) {
       }
     }
     return { id: workspace.id, title: repairWorkspaceTitle, path: typeof workspace.path === 'string' ? workspace.path : repairWorkspaceDir }
+  }
+
+  /** 解析检修会话对应的活跃 Agent（宿主进程内 API；旧版本没有 resolveAgent 时返回 undefined）。 */
+  async function resolveLiveAgent(controller, sessionId) {
+    if (controller === undefined || typeof controller.resolveAgent !== 'function') return undefined
+    const found = await controller.resolveAgent(sessionId)
+    if (found && typeof found === 'object' && 'agent' in found) return found.agent
+    return found && typeof found === 'object' ? found : undefined
+  }
+
+  /**
+   * 把检修会话切到指定模型，但绝不改写用户的全局默认模型。
+   * 首选宿主进程内 API：agent.model.select() 只往该会话日志追加 model/selection（不碰 agentDefaultModel）；
+   * 旧版本宿主没有 resolveAgent / model.select 时，退回 controller.selectModel 并立即把原默认模型保存回去。
+   * model 为 null 表示沿用当前默认模型；返回是否切换成功。
+   */
+  async function selectRepairModel(controller, sessionId, model) {
+    if (model === null || model === undefined) return true
+    if (controller !== undefined && typeof controller.resolveAgent === 'function') {
+      try {
+        const live = await resolveLiveAgent(controller, sessionId)
+        if (live !== undefined && live.model && typeof live.model.select === 'function') {
+          live.model.select({ provider: model.provider, model: model.model })
+          return true
+        }
+      } catch (error) {
+        log(`解析检修会话 Agent 失败（将退回 selectModel）：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    if (controller === undefined || typeof controller.selectModel !== 'function') return false
+    const defaultModel = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+    const previousDefault = defaultModel && typeof defaultModel.currentSelection === 'function'
+      ? defaultModel.currentSelection()
+      : undefined
+    try {
+      await controller.selectModel({ sessionId, provider: model.provider, model: model.model })
+      return true
+    } catch (error) {
+      log(`切换检修会话模型失败（${model.label}）：${error instanceof Error ? error.message : String(error)}`)
+      return false
+    } finally {
+      if (previousDefault !== undefined && defaultModel && typeof defaultModel.saveSelection === 'function') {
+        try {
+          // 宿主的默认模型保存按提交顺序串行，这里排在 selectModel 的保存之后，不会互相覆盖。
+          await defaultModel.saveSelection(previousDefault)
+        } catch (error) {
+          log(`恢复原默认模型失败：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+    }
+  }
+
+  /** 仅给检修会话设置权限预设（repairPermissionPreset 非空时）；失败只记日志，不影响检修。 */
+  async function applyRepairPermissionPreset(controller, sessionId) {
+    if (repairPermissionPreset === '') return
+    const presets = typeof ctx.get === 'function' ? ctx.get('permissionPresets') : undefined
+    if (presets === undefined) {
+      log(`未找到 permissionPresets 服务，跳过 repairPermissionPreset=${repairPermissionPreset}`)
+      return
+    }
+    try {
+      if (typeof presets.setPreset === 'function') {
+        // 宿主 Remote 方法：按 sessionId 只切换该会话的权限预设，不改全局默认预设。
+        await presets.setPreset({ sessionId, preset: repairPermissionPreset })
+      } else if (typeof presets.set === 'function') {
+        const live = await resolveLiveAgent(controller, sessionId)
+        if (live === undefined || live.session === undefined) throw new Error('无法解析检修会话 Agent')
+        presets.set(live.session, repairPermissionPreset)
+      } else {
+        throw new Error('permissionPresets 没有可用的 set / setPreset 方法')
+      }
+      log(`检修会话 ${sessionId} 权限预设已设为 ${repairPermissionPreset}`)
+    } catch (error) {
+      log(`设置检修会话权限预设失败（${repairPermissionPreset}）：${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   function releaseSlot(state) {
@@ -1538,7 +1644,7 @@ export function apply(ctx, config) {
             '【自动验证未通过】你刚才对 DSH 配置的修改没有通过 dsh-error-autofix 的本地自动验证，插件已把文件自动回滚为修改前的内容。',
             `失败原因：${problemText}`,
             `涉及文件（已回滚）：${files}`,
-            '请根据以上原因重新检查并修正（仍然遵守最小修改、改前备份的原则），修正后把最终报告写入同一报告文件并给出简短摘要。',
+            '请根据以上原因重新检查并修正（仍然遵守最小修改、改前备份的原则），修正后把最终报告作为最终回答输出（插件会自动更新报告文件）。',
           ].join('\n')
           try {
             const receipt = await controller.prompt({
@@ -1561,11 +1667,18 @@ export function apply(ctx, config) {
       }
     }
 
+    // 检修会话把最终报告直接作为回答输出，由插件统一落盘：diagnose 模式下检修会话全程不需要写权限。
+    const finalText = redactSecrets(String(state.lastAssistantText ?? '').trim())
+    if (finalText !== '') {
+      await appendNote(state.reportFile, ['', '## 检修会话最终报告', '', finalText, ''].join('\n'))
+    }
+
     releaseSlot(state)
     repairStates.delete(state.repairId)
 
-    // 记住这次成功的模型，下次检修优先用它（smartModelOrder）。
-    if (smartModelOrderEnabled) {
+    // 记住这次可用的检修模型，下次检修优先用它（smartModelOrder）；自动验证最终未通过的不记为「上次成功」。
+    const verificationOk = verification === undefined || verification.status === 'passed' || verification.status === 'skipped'
+    if (smartModelOrderEnabled && verificationOk) {
       const used = state.plan[state.attempt]
       const label = used ? used.label : '__default__'
       if (modelState.lastGoodModel !== label) {
@@ -1631,22 +1744,38 @@ export function apply(ctx, config) {
           log(`检修会话 ${session.id} 失败类型 ${kind}，优先尝试其他 provider 的候选模型`)
         }
       }
-      const chosen = ordered[0]
-      const next = chosen.entry
+      const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
       const failedTry = state.tries
+      // 按优先级挑第一个能成功切换的候选模型；切换失败的候选直接跳过，不再用旧模型重发。
+      let picked
+      for (const item of ordered) {
+        const ok = await selectRepairModel(controller, session.id, item.entry)
+        if (ok) {
+          picked = item
+          break
+        }
+        log(`候选模型 ${modelLabel(item.entry)} 切换失败，跳过`)
+      }
+      if (picked === undefined) {
+        releaseSlot(state)
+        repairStates.delete(session.id)
+        log(`检修未完成：${session.id} 第 ${failedTry} 次尝试失败（${detail}），且剩余候选模型都切换失败`)
+        await appendNote(state.reportFile, `\n## 检修未完成\n\n检修会话第 ${failedTry} 次尝试失败（\`${detail}\`）后，模型链上剩余候选都切换失败。\n请在插件配置里检查 \`repairModel\` / \`repairFallbackModels\` 是否为这台机器上可用的 \`provider/model\`。\n`)
+        notify('dsh-error-autofix：检修未完成', `${state.code}：${detail}`)
+        return
+      }
+      const next = picked.entry
       state.tries = failedTry + 1
-      state.attempt = chosen.index
+      state.attempt = picked.index
       log(`检修会话 ${session.id} 第 ${failedTry} 次尝试失败（${detail}），改用 ${modelLabel(next)} 重试`)
       await appendNote(state.reportFile, `\n### 检修会话第 ${failedTry} 次尝试失败，改用 \`${modelLabel(next)}\` 重试\n\n\`\`\`text\n${detail}\n\`\`\`\n`)
-      const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
-      if (next && controller && typeof controller.selectModel === 'function') {
-        try {
-          await controller.selectModel({ sessionId: session.id, provider: next.provider, model: next.model })
-        } catch (error) {
-          log(`切换重试模型失败（${next.label}）：${error instanceof Error ? error.message : String(error)}`)
-        }
+      if (next !== null && next !== undefined) {
+        state.currentProvider = next.provider
+      } else {
+        const defaultModel = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
+        const sel = defaultModel && typeof defaultModel.currentSelection === 'function' ? defaultModel.currentSelection() : undefined
+        state.currentProvider = sel && typeof sel.provider === 'string' ? sel.provider : undefined
       }
-      state.currentProvider = next ? next.provider : undefined
       if (controller && typeof controller.prompt === 'function') {
         await deliverPrompt(controller, state)
       } else {
@@ -1850,33 +1979,31 @@ export function apply(ctx, config) {
           log(`按上次成功记录优先使用检修模型 ${modelLabel(good)}`)
         }
       }
-      const first = plan[0] ?? null
       const defaultModel = typeof ctx.get === 'function' ? ctx.get('agentDefaultModel') : undefined
-      const previousDefault = defaultModel && typeof defaultModel.currentSelection === 'function'
+      const defaultSelection = defaultModel && typeof defaultModel.currentSelection === 'function'
         ? defaultModel.currentSelection()
         : undefined
-      let currentProvider = first === null ? undefined : first.provider
-      if (first === null && previousDefault && typeof previousDefault.provider === 'string') {
-        currentProvider = previousDefault.provider
-      }
-      if (first !== null && typeof controller.selectModel === 'function') {
-        // selectModel 会把所选模型保存成用户「默认模型」；下面 finally 里会恢复原默认模型，避免污染日常对话。
-        try {
-          await controller.selectModel({ sessionId: repairId, provider: first.provider, model: first.model })
-          log(`检修会话模型已设为 ${first.label}（模型链：${plan.map(modelLabel).join(' → ')}）`)
-        } catch (error) {
-          log(`切换检修会话模型失败（${first.label}），将沿用默认模型：${error instanceof Error ? error.message : String(error)}`)
-        } finally {
-          if (previousDefault !== undefined && defaultModel && typeof defaultModel.saveSelection === 'function') {
-            try {
-              // 宿主的默认模型保存按提交顺序串行，这里排在 selectModel 的保存之后，不会互相覆盖。
-              await defaultModel.saveSelection(previousDefault)
-            } catch (error) {
-              log(`恢复原默认模型失败：${error instanceof Error ? error.message : String(error)}`)
-            }
-          }
+      const defaultProvider = defaultSelection && typeof defaultSelection.provider === 'string'
+        ? defaultSelection.provider
+        : undefined
+      // 依次尝试模型链上的候选：第一个切换成功的用作本次检修模型；全部切不成功则沿用默认模型（attempt=plan.length，不再重试候选）。
+      let attemptIndex = plan.length
+      let currentProvider = defaultProvider
+      for (let i = 0; i < plan.length; i += 1) {
+        const entry = plan[i]
+        const ok = await selectRepairModel(controller, repairId, entry)
+        if (ok) {
+          attemptIndex = i
+          currentProvider = entry === null ? defaultProvider : entry.provider
+          if (entry !== null) log(`检修会话模型已设为 ${entry.label}（模型链：${plan.map(modelLabel).join(' → ')}）`)
+          break
         }
+        log(`模型 ${modelLabel(entry)} 切换失败，尝试下一个候选`)
       }
+      if (attemptIndex === plan.length && plan.length > 0) {
+        log('模型链上的候选都切换失败，本次检修沿用默认模型')
+      }
+      await applyRepairPermissionPreset(controller, repairId)
 
       // 先登记任务状态，再发提示词：检修会话可能很快就报错。
       state = {
@@ -1886,7 +2013,7 @@ export function apply(ctx, config) {
         prompt,
         reportFile,
         plan,
-        attempt: 0,
+        attempt: attemptIndex,
         tries: 1,
         currentProvider,
         snapshot,
@@ -1946,13 +2073,16 @@ export function apply(ctx, config) {
       notify('dsh-error-autofix：开始检修', `${code}：${message || '(无原文)'}`)
       await deliverPrompt(controller, state)
     } catch (error) {
-      if (!createdSession) {
-        lastHandled.delete(dedupeKey)
-        rollbackTrigger(sourceId, now)
-        active = Math.max(0, active - 1)
-      } else if (state !== null) {
+      if (state !== null) {
         releaseSlot(state)
         repairStates.delete(state.repairId)
+      } else {
+        // 会话还没创建成功，或创建后尚未登记状态：无论走到哪一步，都恰好归还一次名额。
+        active = Math.max(0, active - 1)
+        if (!createdSession) {
+          lastHandled.delete(dedupeKey)
+          rollbackTrigger(sourceId, now)
+        }
       }
       log(`触发失败：${error instanceof Error ? `${error.message}\n${error.stack ?? ''}` : String(error)}`)
     }
@@ -1994,5 +2124,5 @@ export function apply(ctx, config) {
     }
   })
 
-  log(`已启用（模式 ${mode}，冷却 ${Math.round(cooldownMs / 1000)}s，并发上限 ${maxConcurrent}，模型链 ${buildModelPlan().map(modelLabel).join(' → ')}，通知 ${notifyEnabled ? '开' : '关'}，回写来源会话 ${sourceFollowupEnabled ? '开' : '关'}，本地快诊 ${quickTriageEnabled ? '开' : '关'}，自动验证 ${verifyRepairEnabled ? `开（重试 ${verifyRetries} 次）` : '关'}，熔断 ${maxRepairsPerSession > 0 || maxRepairsPerHour > 0 ? `${maxRepairsPerSession}/${maxRepairsPerHour}` : '关'}，智能模型排序 ${smartModelOrderEnabled ? '开' : '关'}，工作区分组 ${repairWorkspaceTitle === '' ? '关' : `「${repairWorkspaceTitle}」(${repairWorkspaceDir})`}，报告目录 ${reportDir}）`)
+  log(`已启用（模式 ${mode}，冷却 ${Math.round(cooldownMs / 1000)}s，并发上限 ${maxConcurrent}，模型链 ${buildModelPlan().map(modelLabel).join(' → ')}，通知 ${notifyEnabled ? '开' : '关'}，回写来源会话 ${sourceFollowupEnabled ? '开' : '关'}，本地快诊 ${quickTriageEnabled ? '开' : '关'}，自动验证 ${verifyRepairEnabled ? `开（重试 ${verifyRetries} 次）` : '关'}，熔断 ${maxRepairsPerSession > 0 || maxRepairsPerHour > 0 ? `${maxRepairsPerSession}/${maxRepairsPerHour}` : '关'}，智能模型排序 ${smartModelOrderEnabled ? '开' : '关'}，权限预设 ${repairPermissionPreset === '' ? '跟随宿主默认' : repairPermissionPreset}，工作区分组 ${repairWorkspaceTitle === '' ? '关' : `「${repairWorkspaceTitle}」(${repairWorkspaceDir})`}，报告目录 ${reportDir}）`)
 }

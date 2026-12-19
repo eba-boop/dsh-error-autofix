@@ -35,3 +35,4 @@
         smartModelOrder: true    # 记住上次成功的检修模型并优先使用；检修会话认证/限流失败时优先换 provider
         repairWorkspaceTitle: 报错检修 # 检修会话在侧栏归入的工作区分组标题；留空 = 不分组，沿用来源目录
         repairWorkspaceDir: ''   # 检修工作区目录，留空 = <reportDir>/workspace
+        repairPermissionPreset: '' # 只给检修会话设置的权限预设（如 danger-full-access）；留空 = 不改宿主默认权限

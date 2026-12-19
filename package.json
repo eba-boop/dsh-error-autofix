@@ -1,6 +1,6 @@
 {
   "name": "dsh-error-autofix",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "DeepSeek Harness 插件：当对话因报错终止时，自动新建一个检修会话分析根因并给出（或执行）最小修复。",
   "type": "module",
   "main": "index.js",
