@@ -1,6 +1,6 @@
 /**
  * dsh-error-autofix — DeepSeek Harness 插件
- * v0.4.1
+ * v0.4.2
  *
  * 当对话以报错结束（durable 事件 turn/end 且 reason.kind === 'error'）时，
  * 自动通过宿主自带的 sessionController 新建一个「检修会话」（和点“新建会话”等价），
@@ -23,11 +23,14 @@
  * - v0.4.1：检修模型切换只作用于单个检修会话（agent.model.select），不再改写用户默认模型；
  *   报告由插件自己落盘（检修会话把完整报告作为最终回答输出），可选 repairPermissionPreset 给检修会话单独设权限预设；
  *   修复异常路径并发名额泄漏；旧报告清理只删除带插件标记的文件。
+ * - v0.4.2：跨会话同错误去重 + 检修名额已满通知；跳过 subagent 会话；检修结束原因分类提示（aborted / max-tokens / blocked）；
+ *   回写标记只在有效期内对报错轮生效；空配置（null/空串）视同未填写；repairTimeoutSec 上限 2147483 秒、会话 ID 文件名消毒；
+ *   plugin.log 超过 1MB 自动轮转为 plugin.log.1；读取会话日志先按事件类型预筛再 JSON.parse。
  */
 
 import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { connect as netConnect } from 'node:net'
 import { homedir } from 'node:os'
@@ -84,6 +87,10 @@ const DEFAULTS = {
 }
 
 const MODEL_PATTERN = /^[^\s/]+\/\S+$/
+/** setTimeout 能接受的最大毫秒数约为 24.8 天；repairTimeoutSec 超过这个值会被截断，避免定时器立刻触发。 */
+const MAX_TIMEOUT_SEC = 2147483
+/** plugin.log 超过 1MB 时轮转成 plugin.log.1，避免日志无限增长。 */
+const LOG_ROTATE_BYTES = 1024 * 1024
 const WINDOWS_TOAST_APP_ID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'
 
 const DEFAULT_PROMPT_TEMPLATE = `你是 DSH 故障检修助手。一个对话刚刚因报错终止，请你定位根因，并做最小修复或给出人工处理步骤。
@@ -159,7 +166,8 @@ export function validateConfig(input) {
   const values = { ...DEFAULTS }
   for (const key of Object.keys(source)) {
     const value = source[key]
-    if (value === undefined) continue
+    // YAML 里留空（`reportDir:`）会解析成 null，空串也视同未填写，统一沿用默认值。
+    if (value === undefined || value === null || value === '') continue
     if (!(key in DEFAULTS)) {
       issues.push({ message: `未知配置项 "${key}"；可用项：${Object.keys(DEFAULTS).join(', ')}`, path: [key] })
       continue
@@ -347,12 +355,19 @@ function toModelList(value) {
 }
 
 /** 同一会话 + 错误指纹（错误码 + 状态 + 原文前 80 字）→ 冷却键。 */
-function dedupeKeyOf(sourceId, code, status, message) {
-  const digest = createHash('sha1')
+/** 错误指纹：只看错误码、HTTP 状态与错误原文前 80 字，不含会话 ID（用于跨会话同错误去重）。 */
+function errorFingerprintOf(code, status, message) {
+  return createHash('sha1')
     .update(`${code}|${status ?? ''}|${oneLine(message).slice(0, 80)}`)
     .digest('hex')
     .slice(0, 12)
-  return `${sourceId}:${digest}`
+}
+
+/** 会话 ID 等用于报告文件名时替换掉路径非法字符，避免含 / \ 等字符写不进去。 */
+function safeFileNamePart(value) {
+  const text = String(value ?? '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim()
+  if (text === '' || text === '.' || text === '..') return 'session'
+  return text.slice(0, 120)
 }
 
 /** 从消息对象里提取可读文本（text / tool-call / image / file）。 */
@@ -766,6 +781,25 @@ function classifyRepairFailure(failure) {
   return 'other'
 }
 
+/** 检修会话 turn/end 的结束原因分类：不再把 aborted / max-tokens / blocked 一律当成“检修完成”。 */
+function repairOutcomeOf(reason) {
+  const kind = reason && typeof reason.kind === 'string' && reason.kind !== '' ? reason.kind : 'unknown'
+  switch (kind) {
+    case 'completed':
+      return { ok: true, title: '检修完成', note: '' }
+    case 'max-tokens':
+      return { ok: false, title: '检修未完成（输出达到上限）', note: '模型输出达到 max-tokens 上限，报告可能不完整' }
+    case 'blocked':
+      return { ok: false, title: '检修未完成（被阻止）', note: '本轮被宿主拦截/阻止（blocked），可能没有实际执行修改' }
+    case 'aborted':
+      return { ok: false, title: '检修未完成（被中止）', note: '本轮被中止（aborted），可能是用户中断或工具取消' }
+    case 'interrupted':
+      return { ok: false, title: '检修未完成（被中断）', note: '本轮被中断（interrupted）' }
+    default:
+      return { ok: false, title: `检修结束（${kind}）`, note: `结束原因：${kind}` }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 系统通知（尽力而为，任何失败都静默，不影响主流程）
 // ---------------------------------------------------------------------------
@@ -843,7 +877,7 @@ export function apply(ctx, config) {
   const maxConcurrent = Math.max(1, Number(opts.maxConcurrent ?? DEFAULTS.maxConcurrent))
   const maxRecent = Math.max(1, Number(opts.maxRecentEvents ?? DEFAULTS.maxRecentEvents))
   const retentionDays = Math.max(0, Number(opts.retentionDays ?? DEFAULTS.retentionDays))
-  const repairTimeoutMs = Math.max(0, Number(opts.repairTimeoutSec ?? DEFAULTS.repairTimeoutSec)) * 1000
+  const repairTimeoutMs = Math.min(MAX_TIMEOUT_SEC, Math.max(0, Number(opts.repairTimeoutSec ?? DEFAULTS.repairTimeoutSec))) * 1000
   const notifyEnabled = opts.notify !== false
   const quickTriageEnabled = opts.quickTriage !== false
   const verifyRepairEnabled = opts.verifyRepair !== false
@@ -879,6 +913,10 @@ export function apply(ctx, config) {
   const globalTriggers = []
   /** 熔断通知防刷屏：sourceId -> 上次通知时间戳。 */
   const lastBreakerNotice = new Map()
+  /** 跨会话同错误去重：错误指纹 -> { time, sourceId }（只统计模型检修，不含会话 ID）。 */
+  const errorHandled = new Map()
+  /** 检修名额已满通知防刷屏：最后一次通知时间戳。 */
+  let lastSlotNoticeAt = 0
   /** 上次成功的检修模型（持久化在 <reportDir>/state.json，用于 smartModelOrder 优先使用）。 */
   const modelState = { lastGoodModel: '' }
   try {
@@ -901,9 +939,23 @@ export function apply(ctx, config) {
   function log(message) {
     const line = `[${new Date().toISOString()}] ${message}`
     console.log(`[dsh-error-autofix] ${line}`)
-    // 桌面宿主不落盘 stdout，这里同步写一份 plugin.log 方便排查。
+    // 桌面宿主不落盘 stdout，这里同步写一份 plugin.log 方便排查；超过 1MB 轮转为 plugin.log.1。
+    const logPath = join(reportDir, 'plugin.log')
     try {
-      appendFileSync(join(reportDir, 'plugin.log'), `${line}\n`, 'utf8')
+      try {
+        if (statSync(logPath).size >= LOG_ROTATE_BYTES) {
+          const rotated = `${logPath}.1`
+          try {
+            unlinkSync(rotated)
+          } catch {
+            // 还没有旧备份
+          }
+          renameSync(logPath, rotated)
+        }
+      } catch {
+        // 日志文件还不存在
+      }
+      appendFileSync(logPath, `${line}\n`, 'utf8')
     } catch {
       // 报告目录不可写时忽略
     }
@@ -949,6 +1001,17 @@ export function apply(ctx, config) {
         if (key && Number.isFinite(time) && bootTime - time < cooldownMs) {
           lastHandled.set(key, Math.max(lastHandled.get(key) ?? 0, time))
           cooldown += 1
+        }
+        if (typeof entry.repairSessionId === 'string' && entry.repairSessionId !== '' && Number.isFinite(time) && bootTime - time < cooldownMs) {
+          const errorKey = typeof entry.errorKey === 'string' && entry.errorKey !== ''
+            ? entry.errorKey
+            : (key !== undefined && key.includes(':') ? key.slice(key.indexOf(':') + 1) : '')
+          if (errorKey !== '') {
+            const prev = errorHandled.get(errorKey)
+            if (prev === undefined || time > prev.time) {
+              errorHandled.set(errorKey, { time, sourceId: typeof entry.sourceSessionId === 'string' ? entry.sourceSessionId : '' })
+            }
+          }
         }
         if (Number.isFinite(time) && typeof entry.sourceSessionId === 'string') {
           // 模型检修的触发计入熔断（本地快诊不花 token，不计入全局/会话检修额度）。
@@ -1111,8 +1174,10 @@ export function apply(ctx, config) {
       try {
         const text = zstdDecompressSync(readFileSync(logFile)).toString('utf8')
         const digest = []
+        // 只解析可能产出摘要的事件类型，其它事件直接跳过，避免整份日志逐行 JSON.parse 卡住宿主。
+        const relevantLine = /"(?:user\/message|assistant\/message|tool\/call|tool\/result|turn\/end)"/
         for (const line of text.split(/\r?\n/)) {
-          if (line.trim() === '') continue
+          if (line.trim() === '' || !relevantLine.test(line)) continue
           let parsed
           try {
             parsed = JSON.parse(line)
@@ -1610,6 +1675,7 @@ export function apply(ctx, config) {
 
   /** 检修会话正常结束后的收尾：自动验证改动过的配置 → 未通过则回滚并让同一会话重试 → 通过/最终失败都写报告 footer。 */
   async function finishRepair(state, reason) {
+    const outcome = repairOutcomeOf(reason)
     let verification
     if (verifyRepairEnabled && state.snapshot !== undefined) {
       try {
@@ -1670,15 +1736,17 @@ export function apply(ctx, config) {
     // 检修会话把最终报告直接作为回答输出，由插件统一落盘：diagnose 模式下检修会话全程不需要写权限。
     const finalText = redactSecrets(String(state.lastAssistantText ?? '').trim())
     if (finalText !== '') {
-      await appendNote(state.reportFile, ['', '## 检修会话最终报告', '', finalText, ''].join('\n'))
+      const heading = outcome.ok ? '## 检修会话最终报告' : '## 检修会话输出（未正常结束）'
+      const note = outcome.ok || outcome.note === '' ? [] : ['', `> ${outcome.note}`]
+      await appendNote(state.reportFile, ['', heading, ...note, '', finalText, ''].join('\n'))
     }
 
     releaseSlot(state)
     repairStates.delete(state.repairId)
 
-    // 记住这次可用的检修模型，下次检修优先用它（smartModelOrder）；自动验证最终未通过的不记为「上次成功」。
+    // 记住这次可用的检修模型，下次检修优先用它（smartModelOrder）；只有正常完成且自动验证通过/跳过时才记。
     const verificationOk = verification === undefined || verification.status === 'passed' || verification.status === 'skipped'
-    if (smartModelOrderEnabled && verificationOk) {
+    if (smartModelOrderEnabled && verificationOk && outcome.ok) {
       const used = state.plan[state.attempt]
       const label = used ? used.label : '__default__'
       if (modelState.lastGoodModel !== label) {
@@ -1696,6 +1764,7 @@ export function apply(ctx, config) {
       `- 检修会话：\`${state.repairId}\``,
       `- 报告文件：\`${state.reportFile}\``,
       `- 结束原因：\`${reason?.kind ?? 'unknown'}\`，时间：${new Date().toISOString()}`,
+      `- 结束状态：${outcome.title}${outcome.note !== '' ? ` — ${outcome.note}` : ''}`,
       '- 继续追问：直接打开上面的检修会话；回滚改动：见报告「已做修改」里的备份路径。',
       ...formatVerificationSection(state.lastVerification, state.verifyAttempts),
       '',
@@ -1705,13 +1774,16 @@ export function apply(ctx, config) {
     }
     await appendNote(state.reportFile, footer.join('\n'))
     const failed = verification !== undefined && verification.status !== 'passed' && verification.status !== 'skipped'
-    log(`检修完成：${state.repairId}（${reason?.kind ?? 'unknown'}）；报告：${state.reportFile}`)
-    notify(
-      failed ? 'dsh-error-autofix：检修完成（自动验证未通过，已回滚）' : 'dsh-error-autofix：检修完成',
-      `${state.code}${summary !== '' ? ` — ${summary}` : ''}`,
-    )
+    log(`${outcome.title}：${state.repairId}（${reason?.kind ?? 'unknown'}）；报告：${state.reportFile}`)
+    const notifyTitle = failed
+      ? `dsh-error-autofix：${outcome.ok ? '检修完成' : outcome.title}（自动验证未通过，已回滚）`
+      : `dsh-error-autofix：${outcome.title}`
+    const notifyBody = outcome.ok
+      ? `${state.code}${summary !== '' ? ` — ${summary}` : ''}`
+      : `${state.code}${outcome.note !== '' ? ` — ${outcome.note}` : ''}`
+    notify(notifyTitle, notifyBody)
     const controller = typeof ctx.get === 'function' ? ctx.get('sessionController') : undefined
-    if (sourceFollowupEnabled && summary !== '' && controller) {
+    if (sourceFollowupEnabled && outcome.ok && summary !== '' && controller) {
       await sendSourceFollowup(controller, state, summary)
     }
   }
@@ -1808,7 +1880,8 @@ export function apply(ctx, config) {
     const now = Date.now()
     const message = redactSecrets(oneLine(failure.message ?? failure.reason ?? '(无原文)')).slice(0, 800)
     const status = failure.status ?? '无'
-    const dedupeKey = dedupeKeyOf(sourceId, code, status, message)
+    const errorKey = errorFingerprintOf(code, status, message)
+    const dedupeKey = `${sourceId}:${errorKey}`
 
     const last = lastHandled.get(dedupeKey)
     if (last !== undefined && now - last < cooldownMs) {
@@ -1833,7 +1906,7 @@ export function apply(ctx, config) {
           : process.cwd()
         const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
         await mkdir(reportDir, { recursive: true })
-        const reportFile = join(reportDir, `${sourceId}-${stamp}.md`)
+        const reportFile = join(reportDir, `${safeFileNamePart(sourceId)}-${stamp}.md`)
         const hints = scanConfigHints(quick.needles)
         if (quick.envHints) hints.push(...apiKeyEnvHints())
         const sessionLog = locateSessionLog(sourceId)
@@ -1867,6 +1940,20 @@ export function apply(ctx, config) {
       return
     }
 
+    // 跨会话同错误去重：同一种错误（不含会话 ID）在冷却期内刚被别的会话触发过检修，就跳过，
+    // 避免服务商整体故障时每个对话都各开一个检修（只对模型检修生效，不影响上面的本地快诊）。
+    const lastError = errorHandled.get(errorKey)
+    if (lastError !== undefined) {
+      if (now - lastError.time < cooldownMs) {
+        if (lastError.sourceId !== sourceId) {
+          log(`跳过 ${sourceId}（${code}）：相同错误刚在会话 ${lastError.sourceId} 触发过检修（跨会话去重）`)
+          return
+        }
+      } else {
+        errorHandled.delete(errorKey)
+      }
+    }
+
     // 熔断：限制同一会话与全局的检修触发次数，避免模型连续报错时反复烧 token。
     const breaker = breakerReason(sourceId, now)
     if (breaker !== undefined) {
@@ -1881,6 +1968,10 @@ export function apply(ctx, config) {
 
     if (active >= maxConcurrent) {
       log(`跳过 ${sourceId}（${code}）：已有 ${active} 个检修会话在运行`)
+      if (now - lastSlotNoticeAt >= 60 * 1000) {
+        lastSlotNoticeAt = now
+        notify('dsh-error-autofix：检修名额已满', `${code}：已有 ${active} 个检修会话在运行，本次报错已跳过`)
+      }
       return
     }
 
@@ -1891,6 +1982,7 @@ export function apply(ctx, config) {
     }
 
     lastHandled.set(dedupeKey, now)
+    errorHandled.set(errorKey, { time: now, sourceId })
     recordTrigger(sourceId, now)
     active += 1
     let state = null
@@ -1901,7 +1993,7 @@ export function apply(ctx, config) {
         : process.cwd()
       const stamp = new Date(now).toISOString().replace(/[:.]/g, '-')
       await mkdir(reportDir, { recursive: true })
-      const reportFile = join(reportDir, `${sourceId}-${stamp}.md`)
+      const reportFile = join(reportDir, `${safeFileNamePart(sourceId)}-${stamp}.md`)
       // 检修开始前对 DSH 配置文件做内存快照（改动后由 verifyConfigs 校验，未通过可自动回滚）。
       const snapshot = verifyRepairEnabled ? takeConfigSnapshot() : undefined
 
@@ -2062,6 +2154,7 @@ export function apply(ctx, config) {
           code,
           status: failure.status ?? null,
           dedupeKey,
+          errorKey,
           mode,
           message,
           reportFile,
@@ -2081,6 +2174,7 @@ export function apply(ctx, config) {
         active = Math.max(0, active - 1)
         if (!createdSession) {
           lastHandled.delete(dedupeKey)
+          if (errorHandled.get(errorKey)?.time === now) errorHandled.delete(errorKey)
           rollbackTrigger(sourceId, now)
         }
       }
@@ -2106,13 +2200,18 @@ export function apply(ctx, config) {
         if (event.type === 'turn/end') void handleRepairTurnEnd(session, event)
         return
       }
+      // 子代理（subagent）会话出错不触发检修：它们是内部辅助会话，用户看不到，也不该占用检修名额。
+      if (session.header && session.header.origin === 'subagent') return
       record(session.id, event)
       if (event.type !== 'turn/end') return
       const reason = event.data && event.data.reason
       const pendingUntil = followupPending.get(session.id)
       if (pendingUntil !== undefined) {
-        followupPending.delete(session.id)
-        if (reason && reason.kind === 'error') {
+        if (Date.now() > pendingUntil) {
+          // 回写标记只在有效期内生效，过期后不再影响后续报错轮。
+          followupPending.delete(session.id)
+        } else if (reason && reason.kind === 'error') {
+          followupPending.delete(session.id)
           log(`跳过 ${session.id}：这是检修摘要回写触发的轮次，失败不再触发新检修`)
           return
         }

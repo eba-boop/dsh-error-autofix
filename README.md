@@ -5,7 +5,7 @@ DeepSeek Harness（DSH）插件：**对话因报错终止时，自动新建一�
 ## 它做了什么
 
 1. 监听宿主事件 `session/event` 中 `turn/end` 且 `reason.kind === 'error'` 的终态失败（用户取消、正常结束、输出超长都不会触发）。
-2. 守卫：同一会话 + 同一错误指纹（错误码 + HTTP 状态 + 错误原文前 80 字）在冷却时间内只触发一次；同时只运行 `maxConcurrent` 个检修会话；检修会话自身报错**永不触发新检修**（防递归）。
+2. 守卫：同一会话 + 同一错误指纹（错误码 + HTTP 状态 + 错误原文前 80 字）在冷却时间内只触发一次；同一种错误（不含会话 ID）在冷却期内刚被别的会话触发过检修也会跳过（跨会话去重）；同时只运行 `maxConcurrent` 个检修会话，名额已满时跳过并通知；检修会话自身报错**永不触发新检修**（防递归）；`subagent` 子代理会话报错不触发检修、不占名额。
 3. 调用宿主自带的 `sessionController` 新建一个普通会话，把「故障事实 + 完整错误对象 + 最近真实对话 + 诊断提示词」作为第一条消息发给它。检修会话默认归入侧栏独立的工作区分组 **「报错检修」**（目录 `<reportDir>/workspace`，可用 `repairWorkspaceTitle` / `repairWorkspaceDir` 调整，标题留空则沿用来源会话目录）；切换检修模型只作用于检修会话本身（优先用宿主 `agent.model.select`，旧版宿主退回 `selectModel` 并立即恢复原默认模型），不会改写你的默认模型。
 4. **模型回退链**：按 `repairModel` → `repairFallbackModels` 的顺序使用模型。检修会话自己报错（比如首选模型密钥失效）时，自动切到链上的下一个模型并重发同一份提示词；整条链都失败时在报告末尾写明「检修未完成」。
 5. **重启不失效**：哪些会话是检修会话（血缘）、冷却期内的触发记录都从 `history.jsonl` 恢复，重启 DSH 后不会误触发或重复检修。
@@ -22,9 +22,10 @@ DeepSeek Harness（DSH）插件：**对话因报错终止时，自动新建一�
     - `<来源会话ID>-<时间>.md`：本次检修任务（或本地快诊结果）、提示词、回退/结果记录、自动验证结果、后续行动与摘要（检修会话把最终报告作为最终回答输出，由插件写入这个文件）
     - `history.jsonl`：每次触发的流水记录（含 `dedupeKey` / `mode`（`repair` 或 `quick`）/ `quickRule` / `repairSessionId`）
     - `state.json`：上次成功的检修模型（供 `smartModelOrder` 使用）
-    - `plugin.log`：插件自己的运行日志，排查问题先看它
+    - `plugin.log`：插件自己的运行日志，排查问题先看它（超过 1MB 自动轮转为 `plugin.log.1`）
 16. **权限与报告落盘**：默认模板下检修会话把完整报告直接作为最终回答输出，由插件写入报告文件，`diagnose` 模式下检修会话全程不需要写权限；`repair` 模式如需修改 `~/.dsh` 配置且宿主是默认权限（`workspace-write` + `ask`），可设置 `repairPermissionPreset`（如 `danger-full-access`）只给检修会话放开权限，或手动在侧栏检修会话里审批。
 17. **安全的旧报告清理**：只删除 `reportDir` 下首行带 `<!-- 由 dsh-error-autofix 创建于` 标记且超过 `retentionDays` 天的 `.md` 文件，不会误删你自己放在该目录里的 Markdown。
+18. **结束原因与健壮性**：检修会话以 `aborted` / `max-tokens` / `blocked` 结束时不再报「检修完成」，而是分别提示未完成原因，且不会记为上次成功模型或回写来源会话；YAML 留空配置（`null` 或空串）视同未填写沿用默认值；`repairTimeoutSec` 上限 2147483 秒（约 24.8 天）；会话 ID 作为报告文件名前会替换 `/`、`\` 等非法字符；读取持久化会话日志时先按事件类型字符串预筛再 `JSON.parse`，减少大日志卡顿；回写来源会话后的 10 分钟免检修标记只在有效期内对报错轮生效，过期后失效，且不会被无关的成功轮消耗。
 
 ## 安装
 
@@ -34,7 +35,7 @@ DeepSeek Harness（DSH）插件：**对话因报错终止时，自动新建一�
 2. 粘贴下面任意一个地址，点击「安装」：
 
    - Release 安装包（推荐，版本固定）：
-     `https://github.com/eba-boop/dsh-error-autofix/releases/download/v0.4.1/dsh-error-autofix-0.4.1.tgz`
+     `https://github.com/eba-boop/dsh-error-autofix/releases/download/v0.4.2/dsh-error-autofix-0.4.2.tgz`
    - GitHub 仓库地址：
      `https://github.com/eba-boop/dsh-error-autofix`
 
@@ -43,7 +44,7 @@ DeepSeek Harness（DSH）插件：**对话因报错终止时，自动新建一�
 ### 方式二：命令行
 
 ```bash
-dsh plugin --profile desktop add https://github.com/eba-boop/dsh-error-autofix/releases/download/v0.4.1/dsh-error-autofix-0.4.1.tgz
+dsh plugin --profile desktop add https://github.com/eba-boop/dsh-error-autofix/releases/download/v0.4.2/dsh-error-autofix-0.4.2.tgz
 # 或 github 简写
 dsh plugin --profile desktop add github:eba-boop/dsh-error-autofix#<commit-sha>
 # 或本地目录
@@ -64,7 +65,7 @@ dsh plugin --profile desktop add /absolute/path/to/dsh-error-autofix
     maxRecentEvents: 12      # 附带的最近事件条数（真实消息摘要）
     reportDir: ''            # 报告目录，留空 = <DSH_HOME>/error-repair
     retentionDays: 30        # 超过多少天的旧 .md 报告自动清理；0 = 不清理
-    repairTimeoutSec: 900    # 单个检修会话最长运行秒数，超时释放并发名额；0 = 不限制
+    repairTimeoutSec: 900    # 单个检修会话最长运行秒数，超时释放并发名额；0 = 不限制，上限 2147483
     promptTemplate: ''       # 自定义提示词，留空 = 内置模板（见 index.js）
     repairModel: ''          # 检修首选模型 "provider/model"；留空 = 沿用当前默认模型
     repairFallbackModels: [] # 模型回退链：检修会话失败时依次切换重试
